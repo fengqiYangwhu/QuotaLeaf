@@ -1,6 +1,6 @@
 use super::*;
 use windows_sys::Win32::{Graphics::Gdi::*, System::Registry::*};
-unsafe fn dark() -> bool {
+pub unsafe fn dark() -> bool {
     let mut value = 1u32;
     RegGetValueW(
         HKEY_CURRENT_USER,
@@ -13,10 +13,10 @@ unsafe fn dark() -> bool {
     );
     value == 0
 }
-fn rgb(v: u32) -> u32 {
+pub fn rgb(v: u32) -> u32 {
     v.swap_bytes() >> 8
 }
-fn mix(a: u32, b: u32, f: f64) -> u32 {
+pub fn mix(a: u32, b: u32, f: f64) -> u32 {
     let mut result = 0;
     for shift in [0, 8, 16] {
         let x = ((a >> shift) & 255) as f64;
@@ -44,7 +44,7 @@ unsafe fn ring(dc: HDC, cx: i32, cy: i32, r: i32, f: f64, col: u32, track: u32, 
         }
     }
 }
-pub unsafe fn icon() -> HICON {
+pub unsafe fn icon(value: Option<i32>) -> HICON {
     let mut bits = [0u8; 4096];
     let mask = [0u8; 128];
     for y in 0..32 {
@@ -53,14 +53,26 @@ pub unsafe fn icon() -> HICON {
             let b = y as f64 - 15.5;
             let d = a.hypot(b);
             let i = (y * 32 + x) * 4;
-            if (d - 11.7).abs() < 2.25 || d < 3.2 {
-                let c = if a > 0. && b < 0. {
-                    [0xff, 0xc4, 0x76, 255]
-                } else {
-                    [0xb3, 0xd5, 0x1d, 255]
-                };
-                bits[i..i + 4].copy_from_slice(&c);
+            let angle = a.atan2(-b).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+            let alpha = (3.3 - (d - 11.6).abs()).clamp(0., 1.);
+            let hue = match value {
+                Some(p) if angle >= p as f64 / 100. => 0x8391a5,
+                Some(0..=9) => 0xff644c,
+                Some(10..=24) => 0xfba52b,
+                Some(_) => 0x10c294,
+                None if a > 0. && b < 0. => 0x76c4ff,
+                None => 0x1dd5b3,
+            };
+            let intensity = if hue == 0x8391a5 { 0.58 } else { 1. };
+            let opacity = if d < 3.0 && value.is_none() {
+                1.
+            } else {
+                alpha * intensity
+            };
+            for j in 0..3 {
+                bits[i + j] = (((hue >> (8 * j)) & 255) as f64 * opacity) as u8;
             }
+            bits[i + 3] = (255. * opacity) as u8;
         }
     }
     CreateIcon(null_mut(), 32, 32, 1, 32, mask.as_ptr(), bits.as_ptr())
@@ -143,8 +155,9 @@ pub unsafe fn draw(h: HWND, s: &State) {
         };
         if opacity > 0. {
             let brush = CreateSolidBrush(rgb(mix(bg, base, opacity)));
+            let half = if matches!(hit, Hit::Alias(_)) { 26 } else { 14 };
             let region =
-                CreateRoundRectRgn(px(x), px(y - 14), px(x + w), px(y + 14), px(16), px(16));
+                CreateRoundRectRgn(px(x), px(y - half), px(x + w), px(y + half), px(18), px(18));
             FillRgn(dc, region, brush);
             DeleteObject(region);
             DeleteObject(brush);
@@ -186,7 +199,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
         let codex = r.0 == "Codex";
         let alias = s.aliases[&r.4].as_str().filter(|n| !n.is_empty());
         if editable && s.hovered == hit {
-            pill(hit, 9, y + 32, 112, blue, 0.)
+            pill(hit, 9, y + 32, if codex { 112 } else { 169 }, blue, 0.)
         }
         let label = if let Some(a) = alias {
             if r.0 == "Antigravity" {
@@ -309,7 +322,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
                     };
                 }
             }
-            let col = if frac < 0.15 {
+            let col = if frac < 0.10 {
                 if night {
                     0xff967a
                 } else {

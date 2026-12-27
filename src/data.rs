@@ -19,6 +19,7 @@ pub struct Row(
     pub [&'static str; 2],
     pub String, // Stable local alias key.
     pub bool,   // Has renewable Codex authorization.
+    pub usize,  // Source slot, independent of display order.
 );
 pub fn now() -> i64 {
     SystemTime::now()
@@ -71,6 +72,7 @@ fn row(name: &str, label: &str) -> Row {
         ["5h", "7d"],
         String::new(),
         false,
+        0,
     )
 }
 fn codex(v: &V, label: &str) -> Row {
@@ -242,7 +244,7 @@ pub fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.3.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.4.0"}}}"#,
             ),
             (
                 2,
@@ -344,7 +346,12 @@ pub fn ag_count(cfg: &V) -> usize {
         cfg["agy_profiles"].as_u64().unwrap_or(1).min(10) as usize
     }
 }
+pub fn empty_row() -> Row {
+    row("QuotaLeaf", "设置中添加账号")
+}
 pub fn load() -> Vec<Row> {
+    let prefs = crate::prefs::Prefs::load();
+    let removed = prefs.removed.clone();
     let settings = read(config());
     if !settings.is_object() {
         return vec![row("QuotaLeaf", "配置格式错误")];
@@ -353,16 +360,26 @@ pub fn load() -> Vec<Row> {
     let ag = thread::spawn(move || {
         let mut rows = vec![];
         for i in 1..=ag_count {
+            if removed.contains(&format!("agy:账号 {i:02}")) {
+                continue;
+            }
+            let start = rows.len();
             parse_ag(
                 &query_ag(i).unwrap_or_default(),
                 &format!("账号 {i:02}"),
                 &mut rows,
             );
+            for r in &mut rows[start..] {
+                r.6 = i;
+            }
         }
         rows
     });
     let mut rows = Vec::new();
     for i in 1..=settings["codex"].as_u64().unwrap_or(2).min(20) as usize {
+        if prefs.removed.contains(&format!("codex-{i}")) {
+            continue;
+        }
         let label = format!("账号 {:02}", i);
         let mut r = if root().join(format!("codex{}/auth.json", i)).is_file() {
             codex(&query(i).unwrap_or_default(), &label)
@@ -373,6 +390,7 @@ pub fn load() -> Vec<Row> {
             r.1.push_str(" · 查询失败")
         }
         (r.4, r.5) = local::info(i);
+        r.6 = i;
         if r.2.iter().any(Option::is_some) {
             local::mirror(i)
         }
@@ -388,13 +406,7 @@ pub fn load() -> Vec<Row> {
     {
         let name = a["provider"].as_str().unwrap_or("");
         let label = a["label"].as_str().unwrap_or("默认");
-        let v = if let Some(file) = a["snapshot"].as_str() {
-            read(root().join(file))
-        } else {
-            crate::http::fetch(name, a).unwrap_or_default()
-        };
-        let mut r = extra(name, label, &v);
-        r.4 = format!(
+        let id = format!(
             "{}:{}",
             name,
             a["snapshot"]
@@ -402,6 +414,16 @@ pub fn load() -> Vec<Row> {
                 .or_else(|| a["token_env"].as_str())
                 .unwrap_or(label)
         );
+        if prefs.removed.contains(&id) {
+            continue;
+        }
+        let v = if let Some(file) = a["snapshot"].as_str() {
+            read(root().join(file))
+        } else {
+            crate::http::fetch(name, a).unwrap_or_default()
+        };
+        let mut r = extra(name, label, &v);
+        r.4 = id;
         if r.2.iter().all(Option::is_none) {
             r.1.push_str(" · 无数据")
         }
@@ -420,7 +442,8 @@ pub fn demo() -> Vec<Row> {
         ("Claude Code", "工作", 69., 42.),
     ]
     .into_iter()
-    .map(|(n, l, a, b)| {
+    .enumerate()
+    .map(|(index, (n, l, a, b))| {
         Row(
             n.into(),
             l.into(),
@@ -431,6 +454,7 @@ pub fn demo() -> Vec<Row> {
             ["5h", "7d"],
             format!("demo:{n}:{l}"),
             a != 12.,
+            index + 1,
         )
     })
     .collect()

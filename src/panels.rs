@@ -1,0 +1,1331 @@
+//! Native, DPI-scaled preferences and alias editor. No persistent UI worker.
+use super::*;
+use crate::{
+    data::Row,
+    paint::{mix, rgb},
+    prefs::Prefs,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    General,
+    Accounts,
+    Add,
+    Remove(usize),
+    Hidden,
+    Alias,
+}
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Action {
+    #[default]
+    None,
+    Close,
+    Save,
+    Page(Page),
+    Interval(u32),
+    Ring(usize),
+    Low,
+    Reset,
+    Startup,
+    Prev,
+    Next,
+    Rename(usize),
+    Move(usize, bool),
+    Command(i32),
+    Confirm(usize),
+    Forget,
+    Restore(usize),
+    Enable(usize),
+}
+#[derive(Clone, Copy)]
+struct Area(i32, i32, i32, i32);
+struct Panel {
+    page: Page,
+    prefs: Prefs,
+    aliases: Value,
+    rows: Vec<Row>,
+    active: String,
+    auto: bool,
+    demo: bool,
+    provider: String,
+    input: String,
+    font: HFONT,
+    brush: HBRUSH,
+    dpi: i32,
+    hover: Action,
+    press: Action,
+    controls: Vec<(Area, Action)>,
+    first: usize,
+    command: i32,
+    msg: String,
+    forget: bool,
+    refresh: bool,
+}
+impl Panel {
+    fn new(page: Page) -> Self {
+        Self {
+            page,
+            prefs: Prefs::load(),
+            aliases: Value::Null,
+            rows: vec![],
+            active: String::new(),
+            auto: prefs::startup(),
+            demo: false,
+            provider: String::new(),
+            input: String::new(),
+            font: null_mut(),
+            brush: null_mut(),
+            dpi: 96,
+            hover: Action::None,
+            press: Action::None,
+            controls: vec![],
+            first: 0,
+            command: 0,
+            msg: String::new(),
+            forget: false,
+            refresh: false,
+        }
+    }
+    fn size(&self) -> (i32, i32) {
+        if self.page == Page::Alias {
+            (398, 244)
+        } else {
+            (508, 515)
+        }
+    }
+    fn hit(&self, l: isize) -> Action {
+        let x = (l as i16 as i32) * 96 / self.dpi;
+        let y = ((l >> 16) as i16 as i32) * 96 / self.dpi;
+        self.controls
+            .iter()
+            .rev()
+            .find(|(Area(a, b, w, h), _)| x >= *a && x < a + w && y >= *b && y < b + h)
+            .map_or(Action::None, |v| v.1)
+    }
+    fn persist(&self) -> local::Outcome<()> {
+        if self.demo {
+            Ok(())
+        } else {
+            self.prefs.save()
+        }
+    }
+    fn order(&mut self) {
+        self.prefs.order = self.rows.iter().map(Row::uid).collect();
+    }
+    fn list_len(&self) -> usize {
+        if self.page == Page::Hidden {
+            self.prefs.removed.len()
+        } else {
+            self.rows.len()
+        }
+    }
+    fn to(&mut self, page: Page) {
+        self.controls.clear();
+        self.page = page;
+        self.first = 0;
+        self.hover = Action::None;
+        self.forget = false;
+    }
+    fn remove(&mut self, i: usize) -> local::Outcome<()> {
+        let r = &self.rows[i];
+        let uid = r.uid();
+        let del = self.forget && r.0 == "Codex" && !r.4.is_empty();
+        let prefs = self.prefs.clone();
+        self.prefs.removed.push(uid.clone());
+        self.prefs.order.retain(|k| k != &uid);
+        self.persist()?;
+        if del && !self.demo {
+            let forget = || -> local::Outcome<()> {
+                let _guard = data::PROFILE_IO
+                    .try_lock()
+                    .map_err(|_| "正在查询，请稍后再试")?;
+                if local::active() == r.4 || local::info(r.6).0 != r.4 {
+                    return Err("登录状态发生变化，请刷新");
+                }
+                let path = local::slot(r.6);
+                if path.canonicalize().ok()
+                    == local::live_home().join("auth.json").canonicalize().ok()
+                {
+                    return Err("不能删除当前登录");
+                }
+                std::fs::remove_file(path).map_err(|_| "无法删除本地授权")
+            };
+            if let Err(msg) = forget() {
+                self.prefs = prefs;
+                self.persist()?;
+                return Err(msg);
+            }
+        }
+        self.rows.remove(i);
+        self.refresh = true;
+        self.to(Page::Accounts);
+        self.msg = "已从监控列表移除".into();
+        Ok(())
+    }
+    unsafe fn act(&mut self, h: HWND, action: Action) -> local::Outcome<()> {
+        self.msg.clear();
+        let old = self.prefs.clone();
+        match action {
+            Action::Close => {
+                EndDialog(h, 2);
+                return Ok(());
+            }
+            Action::Save => {
+                if self.page == Page::Alias {
+                    let mut b = [0u16; 66];
+                    let n = GetDlgItemTextW(h, 101, b.as_mut_ptr(), 65);
+                    self.input = String::from_utf16_lossy(&b[..n as usize]).trim().into();
+                }
+                EndDialog(h, 1);
+                return Ok(());
+            }
+            Action::Page(p) => self.to(p),
+            Action::Prev => self.first = self.first.saturating_sub(5),
+            Action::Next => {
+                if self.first + 5 < self.list_len() {
+                    self.first += 5
+                }
+            }
+            Action::Interval(v) => self.prefs.interval = v,
+            Action::Ring(v) => self.prefs.ring = v,
+            Action::Low => self.prefs.low = !self.prefs.low,
+            Action::Reset => self.prefs.recovered = !self.prefs.recovered,
+            Action::Startup => {
+                if !self.demo {
+                    prefs::set_startup(!self.auto)?
+                }
+                self.auto = !self.auto;
+                self.msg = "已保存".into();
+            }
+            Action::Move(i, up) => {
+                let to = if up { i.saturating_sub(1) } else { i + 1 };
+                if to < self.rows.len() {
+                    self.rows.swap(i, to);
+                    self.order();
+                    self.first = to / 5 * 5;
+                    if let Err(e) = self.persist() {
+                        self.rows.swap(i, to);
+                        self.prefs = old;
+                        return Err(e);
+                    }
+                    self.msg = "顺序已保存".into();
+                    return Ok(());
+                }
+            }
+            Action::Rename(i) => {
+                let r = &self.rows[i];
+                if let Some(v) = alias(h, &r.0, self.aliases[&r.4].as_str().unwrap_or("")) {
+                    if !self.demo {
+                        local::rename(&r.4, &v)?;
+                    }
+                    self.aliases[&r.4] = Value::String(v);
+                    self.msg = "别名已保存".into();
+                }
+            }
+            Action::Forget => self.forget = !self.forget,
+            Action::Confirm(i) => return self.remove(i),
+            Action::Restore(i) => {
+                self.prefs.removed.remove(i);
+                self.refresh = true;
+                self.to(Page::Accounts);
+                self.msg = "关闭设置后重新查询".into();
+            }
+            Action::Enable(i) => {
+                if !self.demo {
+                    let mut cfg = data::read(data::config());
+                    let Some(entry) = cfg["accounts"].get_mut(i) else {
+                        return Err("请先配置此服务");
+                    };
+                    if !entry.is_object() {
+                        return Err("配置格式错误");
+                    }
+                    entry["enabled"] = Value::Bool(true);
+                    local::write_atomic(
+                        &data::config(),
+                        &serde_json::to_vec_pretty(&cfg).unwrap(),
+                    )?;
+                }
+                self.refresh = true;
+                self.msg = "已启用，请使用凭据管理器配置授权".into()
+            }
+            Action::Command(id) => {
+                if self.demo {
+                    self.msg = "演示模式不会修改登录或打开外部程序".into()
+                } else {
+                    self.command = id;
+                    EndDialog(h, 1);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        if old != self.prefs {
+            if let Err(e) = self.persist() {
+                self.prefs = old;
+                return Err(e);
+            }
+            if self.msg.is_empty() {
+                self.msg = "已保存".into()
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn add_ag() -> local::Outcome<&'static str> {
+    let cfg = data::read(data::config());
+    let index = data::ag_count(&cfg) + 1;
+    if index > 10 {
+        return Err("最多 10 个 Antigravity 账号");
+    }
+    if !data::login_ag(index) {
+        return Err("登录失败，请检查 agy");
+    }
+    let mut cfg = data::read(data::config());
+    if !cfg.is_object() {
+        return Err("配置格式有误");
+    }
+    cfg["antigravity"] = true.into();
+    cfg["agy_profiles"] = index.into();
+    local::write_atomic(&data::config(), &serde_json::to_vec_pretty(&cfg).unwrap())?;
+    Ok("已添加 Antigravity")
+}
+pub unsafe fn settings(h: HWND) {
+    let panel = STATE.with(|s| {
+        let mut b = s.try_borrow_mut().ok()?;
+        let state = b.as_mut()?;
+        if state.modal {
+            return None;
+        }
+        if state.job.is_some() {
+            state.notify(h, "请等待账号操作完成");
+            return None;
+        }
+        let mut p = Panel::new(Page::General);
+        p.prefs = state.prefs.clone();
+        p.demo = state.demo;
+        p.active = state.active.clone();
+        p.aliases = state.aliases.clone();
+        let mut seen = HashSet::new();
+        p.rows = state
+            .rows
+            .iter()
+            .filter(|r| r.0 != "QuotaLeaf" && seen.insert(r.uid()))
+            .cloned()
+            .collect();
+        state.modal = true;
+        Some(p)
+    });
+    let Some(mut p) = panel else { return };
+    show(h, &mut p);
+    STATE.with(|s| {
+        let mut b = s.borrow_mut();
+        let state = b.as_mut().unwrap();
+        state.modal = false;
+        state.leave = None;
+        let changed = state.prefs.interval != p.prefs.interval;
+        state.prefs = p.prefs;
+        state.aliases = p.aliases;
+        state.prefs.sort(&mut state.rows);
+        state.down = Hit::None;
+        state.hovered = Hit::None;
+        state.offset = 0;
+        if changed && !state.demo {
+            SetTimer(h, 1, state.prefs.interval * 60000, None);
+        }
+        state.update_icon(false);
+        if state.shown {
+            state.place(h)
+        }
+        if p.command != 0 {
+            state.command(h, p.command)
+        }
+        if p.refresh {
+            if state.busy {
+                state.queued = true
+            } else {
+                state.refresh(h)
+            }
+        }
+    });
+}
+pub unsafe fn alias(owner: HWND, provider: &str, initial: &str) -> Option<String> {
+    let mut p = Panel::new(Page::Alias);
+    p.provider = provider.to_owned();
+    p.input = initial.into();
+    if show(owner, &mut p) == 1 {
+        Some(p.input)
+    } else {
+        None
+    }
+}
+unsafe fn show(owner: HWND, p: &mut Panel) -> isize {
+    let style = WS_POPUP | DS_CENTER as u32;
+    let mut template = vec![
+        style as u16,
+        (style >> 16) as u16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        180,
+        112,
+        0,
+        0,
+    ];
+    template.extend(wide(if p.page == Page::Alias {
+        "QuotaLeaf · 账号别名"
+    } else {
+        "QuotaLeaf · 设置"
+    }));
+    let cell = RefCell::new(p);
+    let res = DialogBoxIndirectParamW(
+        GetModuleHandleW(null()),
+        template.as_ptr().cast(),
+        owner,
+        Some(panel_proc),
+        (&cell as *const RefCell<&mut Panel>) as isize,
+    );
+    let p = cell.into_inner();
+    if !p.font.is_null() {
+        DeleteObject(p.font);
+    }
+    if !p.brush.is_null() {
+        DeleteObject(p.brush);
+    }
+    res
+}
+unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == WM_INITDIALOG {
+        SetWindowLongPtrW(h, GWLP_USERDATA, l);
+    }
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<&mut Panel>;
+    if ptr.is_null() {
+        return 0;
+    }
+    let Ok(mut state) = (*ptr).try_borrow_mut() else {
+        return 0;
+    };
+    let p = &mut **state;
+    let mut a = Action::None;
+    match m {
+        WM_INITDIALOG => {
+            let monitor = MonitorFromWindow(GetWindow(h, GW_OWNER), MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(monitor, &mut info);
+            let area = info.rcWork;
+            let (width, height) = p.size();
+            let mut dx = 96;
+            let mut dy = 96;
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            p.dpi = (dx as i32)
+                .min((area.bottom - area.top - 24) * 96 / height)
+                .max(72);
+            let scale = p.dpi;
+            let px = |v: i32| (v * scale + 48) / 96;
+            let (wd, ht) = (px(width), px(height));
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                (area.left + area.right - wd) / 2,
+                (area.top + area.bottom - ht) / 2,
+                wd,
+                ht,
+                SWP_SHOWWINDOW,
+            );
+            let region = CreateRoundRectRgn(0, 0, wd + 1, ht + 1, px(32), px(32));
+            if SetWindowRgn(h, region, 1) == 0 {
+                DeleteObject(region);
+            }
+            DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&2i32 as *const i32).cast(),
+                4,
+            );
+            if p.page == Page::Alias {
+                let edit = CreateWindowExW(
+                    0,
+                    wide("EDIT").as_ptr(),
+                    wide(&p.input).as_ptr(),
+                    WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    px(39),
+                    px(104),
+                    px(320),
+                    px(24),
+                    h,
+                    101 as HMENU,
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                p.font = CreateFontW(
+                    -px(16),
+                    0,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0,
+                    wide("Microsoft YaHei UI").as_ptr(),
+                );
+                p.brush = CreateSolidBrush(rgb(if paint::dark() { 0x282b35 } else { 0xffffff }));
+                SendMessageW(edit, WM_SETFONT, p.font as usize, 1);
+                SendMessageW(edit, 0x00c5, 32, 0);
+                SendMessageW(edit, 0x00b1, 0, -1);
+                SetFocus(edit);
+            }
+            InvalidateRect(h, null(), 0);
+            return 0;
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = w as HDC;
+            let night = paint::dark();
+            SetBkColor(dc, rgb(if night { 0x282b35 } else { 0xffffff }));
+            SetTextColor(dc, rgb(if night { 0xf2f4fa } else { 0x1f2839 }));
+            return p.brush as isize;
+        }
+        WM_PAINT => {
+            draw(h, p);
+            return 1;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_CLOSE => a = Action::Close,
+        WM_COMMAND => match w as u16 {
+            1 => a = Action::Save,
+            2 => a = Action::Close,
+            _ => return 0,
+        },
+        WM_MOUSEWHEEL if matches!(p.page, Page::Accounts | Page::Hidden) => {
+            a = if (w >> 16) as i16 > 0 {
+                Action::Prev
+            } else {
+                Action::Next
+            }
+        }
+        WM_MOUSEMOVE => {
+            let hit = p.hit(l);
+            if hit != p.hover {
+                p.hover = hit;
+                InvalidateRect(h, null(), 0);
+            }
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+            if p.hover != Action::None {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            }
+            return 1;
+        }
+        WM_SETCURSOR if p.hover != Action::None => {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            return 1;
+        }
+        0x02A3 => {
+            p.hover = Action::None;
+            InvalidateRect(h, null(), 0);
+            return 1;
+        }
+        WM_LBUTTONDOWN => {
+            p.press = p.hit(l);
+            if p.press == Action::None && ((l >> 16) as i16 as i32) * 96 / p.dpi < 63 {
+                drop(state);
+                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                return 1;
+            }
+            SetCapture(h);
+            InvalidateRect(h, null(), 0);
+            return 1;
+        }
+        WM_LBUTTONUP => {
+            let down = std::mem::take(&mut p.press);
+            ReleaseCapture();
+            if p.hit(l) == down {
+                a = down
+            }
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            p.press = Action::None;
+            InvalidateRect(h, null(), 0);
+            return 1;
+        }
+        _ => return 0,
+    }
+    if let Err(msg) = p.act(h, a) {
+        p.msg = msg.into();
+    }
+    InvalidateRect(h, null(), 0);
+    1
+}
+
+struct Canvas {
+    dc: HDC,
+    dpi: i32,
+    bg: u32,
+    box_bg: u32,
+    fg: u32,
+    muted: u32,
+    blue: u32,
+    line: u32,
+    red: u32,
+    green: u32,
+    hover: Action,
+    down: Action,
+    controls: Vec<(Area, Action)>,
+}
+impl Canvas {
+    fn px(&self, v: i32) -> i32 {
+        (v * self.dpi + 48) / 96
+    }
+    unsafe fn rect(&self, r: Area, rad: i32, color: u32) {
+        let Area(x, y, w, h) = r;
+        let b = CreateSolidBrush(rgb(color));
+        let region = CreateRoundRectRgn(
+            self.px(x),
+            self.px(y),
+            self.px(x + w) + 1,
+            self.px(y + h) + 1,
+            self.px(rad * 2),
+            self.px(rad * 2),
+        );
+        FillRgn(self.dc, region, b);
+        DeleteObject(region);
+        DeleteObject(b);
+    }
+    unsafe fn label(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        sz: i32,
+        weight: i32,
+        color: u32,
+        center: bool,
+        s: &str,
+    ) {
+        let font = CreateFontW(
+            -self.px(sz),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide(if s.is_ascii() {
+                "Segoe UI"
+            } else {
+                "Microsoft YaHei UI"
+            })
+            .as_ptr(),
+        );
+        let old = SelectObject(self.dc, font);
+        SetTextColor(self.dc, rgb(color));
+        let mut r = RECT {
+            left: self.px(x),
+            right: self.px(x + w),
+            top: self.px(y - 18),
+            bottom: self.px(y + 18),
+        };
+        DrawTextW(
+            self.dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE
+                | DT_NOPREFIX
+                | DT_VCENTER
+                | DT_END_ELLIPSIS
+                | if center { DT_CENTER } else { 0 },
+        );
+        SelectObject(self.dc, old);
+        DeleteObject(font);
+    }
+    unsafe fn title(&self, x: i32, y: i32, w: i32, s: &str) {
+        self.label(x, y, w, 14, 600, self.fg, false, s)
+    }
+    unsafe fn hint(&self, x: i32, y: i32, w: i32, s: &str) {
+        self.label(x, y, w, 12, 400, self.muted, false, s)
+    }
+    unsafe fn button(&mut self, area: Area, a: Action, name: &str, color: u32, bg: u32, sz: i32) {
+        let Area(x, y, w, h) = area;
+        let enabled = a != Action::None;
+        let intensity = if !enabled {
+            0.
+        } else if a == self.down {
+            0.23
+        } else if a == self.hover {
+            0.105
+        } else {
+            0.
+        };
+        let surface = mix(
+            bg,
+            if color == 0xffffff { 0x000000 } else { color },
+            intensity,
+        );
+        self.rect(area, 9, surface);
+        self.label(
+            x,
+            y + h / 2,
+            w,
+            sz,
+            if sz >= 16 { 400 } else { 600 },
+            color,
+            true,
+            name,
+        );
+        if enabled {
+            self.controls.push((area, a));
+        }
+    }
+    unsafe fn toggle(&mut self, y: i32, txt: &str, detail: &str, on: bool, a: Action) {
+        let area = Area(29, y - 28, 450, 56);
+        if self.hover == a || self.down == a {
+            self.rect(
+                area,
+                10,
+                mix(
+                    self.box_bg,
+                    self.blue,
+                    if self.down == a { 0.11 } else { 0.05 },
+                ),
+            );
+        }
+        self.controls.push((area, a));
+        self.title(43, y - 9, 340, txt);
+        self.hint(43, y + 11, 366, detail);
+        self.rect(
+            Area(422, y - 11, 40, 23),
+            12,
+            if on {
+                self.green
+            } else {
+                mix(self.line, self.muted, 0.3)
+            },
+        );
+        self.rect(Area(if on { 441 } else { 425 }, y - 8, 17, 17), 9, 0xffffff);
+    }
+    unsafe fn segment(&mut self, x: i32, y: i32, w: i32, items: &[(&str, Action, bool)]) {
+        self.rect(Area(x, y, w, 34), 10, self.line);
+        let n = items.len() as i32;
+        for (i, (label, a, sel)) in items.iter().enumerate() {
+            let i = i as i32;
+            self.button(
+                Area(x + 3 + i * (w - 6) / n, y + 3, (w - 6) / n, 28),
+                *a,
+                label,
+                if *sel { self.blue } else { self.muted },
+                if *sel { self.box_bg } else { self.line },
+                12,
+            )
+        }
+    }
+    unsafe fn header(&mut self, p: &Panel) {
+        let width = p.size().0;
+        if p.page == Page::Alias {
+            self.label(185, 38, 144, 13, 500, self.muted, true, &p.provider);
+        }
+        self.rect(Area(24, 22, 32, 32), 11, mix(self.bg, self.green, 0.14));
+        self.rect(Area(31, 29, 18, 18), 10, self.green);
+        self.rect(Area(35, 33, 10, 10), 6, self.bg);
+        self.rect(Area(44, 28, 7, 7), 4, self.blue);
+        self.label(
+            67,
+            37,
+            214,
+            19,
+            700,
+            self.fg,
+            false,
+            if p.page == Page::Alias {
+                "编辑别名"
+            } else {
+                "QuotaLeaf"
+            },
+        );
+        self.button(
+            Area(width - 54, 21, 30, 30),
+            Action::Close,
+            "×",
+            self.muted,
+            self.line,
+            19,
+        );
+        if p.page != Page::Alias {
+            self.segment(
+                238,
+                20,
+                199,
+                &[
+                    ("常规", Action::Page(Page::General), p.page == Page::General),
+                    (
+                        "账号管理",
+                        Action::Page(Page::Accounts),
+                        p.page != Page::General,
+                    ),
+                ],
+            );
+        }
+    }
+    unsafe fn general(&mut self, p: &Panel) {
+        self.rect(Area(24, 76, 460, 135), 15, self.box_bg);
+        self.title(43, 106, 120, "自动刷新");
+        let items = [1, 5, 15, 30, 60].map(|n| {
+            (
+                match n {
+                    1 => "1 分",
+                    5 => "5 分",
+                    15 => "15 分",
+                    30 => "30 分",
+                    _ => "60 分",
+                },
+                Action::Interval(n),
+                p.prefs.interval == n,
+            )
+        });
+        self.segment(175, 90, 290, &items);
+        self.rect(Area(43, 138, 420, 1), 0, self.line);
+        self.title(43, 162, 124, "托盘圆环");
+        self.hint(43, 185, 139, "当前 Codex 账号");
+        let ring = p.prefs.ring;
+        self.segment(
+            209,
+            155,
+            256,
+            &[
+                ("5 小时", Action::Ring(0), ring == 0),
+                ("7 天", Action::Ring(1), ring == 1),
+                ("静态图标", Action::Ring(2), ring == 2),
+            ],
+        );
+        self.rect(Area(24, 224, 460, 130), 15, self.box_bg);
+        self.toggle(
+            257,
+            "低额度提醒",
+            "剩余额度低于 10% 时通知一次",
+            p.prefs.low,
+            Action::Low,
+        );
+        self.rect(Area(43, 288, 420, 1), 0, self.line);
+        self.toggle(
+            321,
+            "额度恢复提醒",
+            "查询确认额度重置后通知",
+            p.prefs.recovered,
+            Action::Reset,
+        );
+        self.rect(Area(24, 367, 460, 66), 15, self.box_bg);
+        self.toggle(
+            400,
+            "开机自动启动",
+            "登录 Windows 后在系统托盘运行",
+            p.auto,
+            Action::Startup,
+        );
+    }
+    unsafe fn accounts(&mut self, p: &Panel) {
+        self.label(
+            26,
+            95,
+            200,
+            16,
+            600,
+            self.fg,
+            false,
+            &format!("监控账号  ·  {}", p.rows.len()),
+        );
+        if !p.prefs.removed.is_empty() {
+            self.button(
+                Area(239, 78, 114, 34),
+                Action::Page(Page::Hidden),
+                "已移除",
+                self.muted,
+                self.line,
+                12,
+            );
+        }
+        self.button(
+            Area(361, 78, 123, 34),
+            Action::Page(Page::Add),
+            "＋ 添加账号",
+            0xffffff,
+            0x1673eb,
+            13,
+        );
+        self.rect(Area(24, 125, 460, 295), 15, self.box_bg);
+        if p.rows.is_empty() {
+            self.label(40, 264, 428, 15, 600, self.fg, true, "暂无监控账号");
+            self.label(
+                40,
+                292,
+                428,
+                12,
+                400,
+                self.muted,
+                true,
+                "添加一个账号，或等待首次刷新完成",
+            );
+        }
+        for (i, r) in p.rows.iter().enumerate().skip(p.first).take(5) {
+            let y = 125 + 59 * (i - p.first) as i32;
+            if i > p.first {
+                self.rect(Area(39, y, 430, 1), 0, self.line)
+            }
+            let tone = if r.0 == "Antigravity" {
+                self.blue
+            } else if r.0 == "Codex" {
+                self.green
+            } else {
+                0x9672e9
+            };
+            self.rect(Area(38, y + 13, 34, 34), 11, mix(self.box_bg, tone, 0.12));
+            self.label(
+                38,
+                y + 30,
+                34,
+                15,
+                700,
+                tone,
+                true,
+                &r.0.chars().next().unwrap_or('?').to_string(),
+            );
+            let editable = !r.4.is_empty();
+            let name = r.display(&p.aliases);
+            if self.hover == Action::Rename(i) {
+                self.rect(
+                    Area(77, y + 5, 171, 49),
+                    8,
+                    mix(self.box_bg, self.blue, 0.09),
+                )
+            }
+            self.title(83, y + 20, 147, &name);
+            if editable {
+                self.controls
+                    .push((Area(77, y + 5, 171, 49), Action::Rename(i)));
+                self.hint(229, y + 20, 20, "✎");
+            }
+            let active = editable && r.4 == p.active;
+            let context = if active {
+                "当前"
+            } else if r.0 == "Codex" {
+                if r.5 {
+                    "可续期"
+                } else if editable {
+                    "临时授权"
+                } else {
+                    "未登录"
+                }
+            } else {
+                "已启用"
+            };
+            self.hint(83, y + 41, 179, &format!("{} · {}", r.0, context));
+            let auth = match r.0.as_str() {
+                "Codex" => 10 + r.6 as i32,
+                "Antigravity" => 100 + r.6 as i32,
+                _ => 5,
+            };
+            self.button(
+                Area(253, y + 14, 76, 31),
+                Action::Command(auth),
+                if !editable {
+                    "登录"
+                } else if r.0 == "Codex" || r.0 == "Antigravity" {
+                    "重新授权"
+                } else {
+                    "凭据"
+                },
+                self.blue,
+                mix(self.blue, self.box_bg, 0.92),
+                12,
+            );
+            for (x, up, txt, enabled) in [
+                (335, true, "↑", i > 0),
+                (370, false, "↓", i + 1 < p.rows.len()),
+            ] {
+                self.button(
+                    Area(x, y + 14, 31, 31),
+                    if enabled {
+                        Action::Move(i, up)
+                    } else {
+                        Action::None
+                    },
+                    txt,
+                    if enabled { self.fg } else { self.muted },
+                    if enabled { self.bg } else { self.box_bg },
+                    16,
+                );
+            }
+            self.button(
+                Area(406, y + 14, 64, 31),
+                Action::Page(Page::Remove(i)),
+                "移除",
+                self.red,
+                self.box_bg,
+                12,
+            );
+        }
+        self.pager(p);
+    }
+    unsafe fn pager(&mut self, p: &Panel) {
+        if p.list_len() > 5 {
+            self.button(
+                Area(25, 425, 66, 26),
+                Action::Prev,
+                "上一页",
+                self.blue,
+                self.bg,
+                12,
+            );
+            self.label(
+                96,
+                438,
+                78,
+                12,
+                500,
+                self.muted,
+                true,
+                &format!("{} / {}", p.first / 5 + 1, p.list_len().div_ceil(5)),
+            );
+            self.button(
+                Area(178, 425, 66, 26),
+                Action::Next,
+                "下一页",
+                self.blue,
+                self.bg,
+                12,
+            );
+        }
+    }
+    unsafe fn add(&mut self, p: &Panel) {
+        self.label(26, 94, 350, 17, 600, self.fg, false, "添加监控账号");
+        self.rect(Area(24, 123, 460, 165), 15, self.box_bg);
+        for (i, (name, button, id)) in [
+            ("Codex · 官方登录", "登录", 6),
+            ("Codex · 独立授权文件", "导入", 7),
+            ("Antigravity · 官方 CLI", "登录", 200),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 151 + i as i32 * 55;
+            self.title(42, y, 280, name);
+            self.button(
+                Area(377, y - 16, 89, 32),
+                Action::Command(*id),
+                button,
+                self.blue,
+                mix(self.box_bg, self.blue, 0.1),
+                13,
+            );
+        }
+        self.hint(
+            26,
+            310,
+            450,
+            "其他服务使用 Windows 凭据管理器中对应的访问凭据。",
+        );
+        self.rect(Area(24, 332, 460, 98), 15, self.box_bg);
+        for (i, (name, idx, enabled)) in extras(p.demo).iter().take(4).enumerate() {
+            let x = 36 + (i as i32 % 2) * 220;
+            let y = 343 + i as i32 / 2 * 42;
+            let label = if *enabled {
+                format!("✓ {name}")
+            } else {
+                format!("＋ {name}")
+            };
+            self.button(
+                Area(x, y, 211, 34),
+                if *enabled {
+                    Action::Command(5)
+                } else {
+                    Action::Enable(*idx)
+                },
+                &label,
+                self.blue,
+                self.bg,
+                12,
+            );
+        }
+    }
+    unsafe fn hidden(&mut self, p: &Panel) {
+        self.label(26, 95, 350, 17, 600, self.fg, false, "已移除的监控项");
+        self.rect(Area(24, 125, 460, 295), 15, self.box_bg);
+        for (i, k) in p.prefs.removed.iter().enumerate().skip(p.first).take(5) {
+            let y = 155 + (i - p.first) as i32 * 59;
+            let label = if let Some(n) = k.strip_prefix("codex-") {
+                format!("Codex · 账号 {n}")
+            } else if let Some(n) = k.strip_prefix("agy:") {
+                format!("Antigravity · {n}")
+            } else {
+                k.split(':').next().unwrap_or("账号").into()
+            };
+            self.title(43, y, 278, &label);
+            self.button(
+                Area(366, y - 16, 97, 32),
+                Action::Restore(i),
+                "恢复监控",
+                self.blue,
+                self.bg,
+                13,
+            );
+        }
+        self.pager(p);
+    }
+    unsafe fn remove(&mut self, p: &Panel, i: usize) {
+        let r = &p.rows[i];
+        self.rect(Area(24, 85, 460, 325), 16, self.box_bg);
+        self.label(50, 140, 408, 18, 600, self.fg, true, "移除这个监控账号？");
+        self.label(
+            50,
+            187,
+            408,
+            16,
+            600,
+            self.blue,
+            true,
+            &format!("{} · {}", r.0, r.display(&p.aliases)),
+        );
+        self.label(
+            50,
+            231,
+            408,
+            13,
+            400,
+            self.muted,
+            true,
+            "移除后不再查询额度，也不再发送相关通知。",
+        );
+        self.label(
+            50,
+            256,
+            408,
+            13,
+            400,
+            self.muted,
+            true,
+            "保留的登录可以在「已移除」中恢复监控。",
+        );
+        if r.0 == "Codex" && !r.4.is_empty() && r.4 != p.active {
+            self.toggle(
+                326,
+                "同时删除组件内的登录文件",
+                "删除后需再次授权，不影响本机当前登录",
+                p.forget,
+                Action::Forget,
+            );
+        } else {
+            self.label(
+                50,
+                325,
+                408,
+                13,
+                400,
+                self.muted,
+                true,
+                "本机登录和外部凭据将保留。",
+            );
+        }
+    }
+    unsafe fn editor(&mut self) {
+        self.hint(25, 71, 356, "只在本机显示，留空可恢复默认名称。");
+        self.rect(Area(24, 91, 350, 48), 12, self.blue);
+        self.rect(Area(26, 93, 346, 44), 10, self.box_bg);
+        self.hint(26, 160, 347, "最多 32 个字符");
+        self.button(
+            Area(199, 186, 80, 36),
+            Action::Close,
+            "取消",
+            self.fg,
+            self.line,
+            13,
+        );
+        self.button(
+            Area(287, 186, 87, 36),
+            Action::Save,
+            "保存",
+            0xffffff,
+            0x1673eb,
+            13,
+        );
+    }
+    unsafe fn footer(&mut self, p: &Panel) {
+        let msg = if !p.msg.is_empty() {
+            &p.msg
+        } else if p.demo {
+            "演示模式 · 不保存改动"
+        } else {
+            match p.page {
+                Page::General => "更改自动保存",
+                Page::Accounts => "点击名称编辑备注，使用箭头排序",
+                Page::Add => "启用服务后可点击名称管理凭据",
+                _ => "",
+            }
+        };
+        let color = if p.msg.is_empty() {
+            self.muted
+        } else {
+            self.blue
+        };
+        self.label(
+            26,
+            479,
+            if matches!(p.page, Page::Remove(_)) {
+                245
+            } else {
+                346
+            },
+            12,
+            400,
+            color,
+            false,
+            msg,
+        );
+        match p.page {
+            Page::Remove(i) => {
+                self.button(
+                    Area(287, 461, 80, 36),
+                    Action::Page(Page::Accounts),
+                    "取消",
+                    self.fg,
+                    self.line,
+                    13,
+                );
+                self.button(
+                    Area(376, 461, 108, 36),
+                    Action::Confirm(i),
+                    "确认移除",
+                    0xffffff,
+                    0xd83d4e,
+                    13,
+                );
+            }
+            Page::Add | Page::Hidden => self.button(
+                Area(385, 461, 99, 36),
+                Action::Page(Page::Accounts),
+                "返回",
+                self.blue,
+                self.line,
+                13,
+            ),
+            _ => self.button(
+                Area(385, 461, 99, 36),
+                Action::Save,
+                "完成",
+                0xffffff,
+                0x1673eb,
+                13,
+            ),
+        }
+    }
+}
+fn extras(demo: bool) -> Vec<(String, usize, bool)> {
+    let cfg = if demo {
+        serde_json::from_str(include_str!("../accounts.example.json")).unwrap()
+    } else {
+        data::read(data::config())
+    };
+    cfg["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, v)| Some((v["provider"].as_str()?.into(), i, v["enabled"] == true)))
+        .collect()
+}
+unsafe fn draw(h: HWND, p: &mut Panel) {
+    let mut ps = zeroed();
+    let target = BeginPaint(h, &mut ps);
+    let mut area: RECT = zeroed();
+    GetClientRect(h, &mut area);
+    let dc = CreateCompatibleDC(target);
+    let scale = if p.dpi <= 120 { 2 } else { 1 };
+    let original = area;
+    area.right *= scale;
+    area.bottom *= scale;
+    let bmp = CreateCompatibleBitmap(target, area.right, area.bottom);
+    let last = SelectObject(dc, bmp);
+    let (bg, box_bg, fg, muted, blue, line, green, red) = if paint::dark() {
+        (
+            0x1b1e25, 0x282b35, 0xf3f6ff, 0xb1bbd0, 0x71b5ff, 0x353a46, 0x3ccea3, 0xff8585,
+        )
+    } else {
+        (
+            0xf3f5fa, 0xffffff, 0x182339, 0x627088, 0x1469dc, 0xe4e9f2, 0x0aa682, 0xcd3648,
+        )
+    };
+    let mut c = Canvas {
+        dc,
+        dpi: p.dpi * scale,
+        bg,
+        box_bg,
+        fg,
+        muted,
+        blue,
+        line,
+        green,
+        red,
+        controls: vec![],
+        hover: p.hover,
+        down: p.press,
+    };
+    let b = CreateSolidBrush(rgb(bg));
+    FillRect(dc, &area, b);
+    DeleteObject(b);
+    SetBkMode(dc, TRANSPARENT as i32);
+    c.header(p);
+    match p.page {
+        Page::General => c.general(p),
+        Page::Accounts => c.accounts(p),
+        Page::Alias => c.editor(),
+        Page::Add => c.add(p),
+        Page::Remove(i) => c.remove(p, i),
+        Page::Hidden => c.hidden(p),
+    }
+    if p.page != Page::Alias {
+        c.footer(p)
+    }
+    p.controls = c.controls;
+    if scale == 1 {
+        BitBlt(target, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
+    } else {
+        SetStretchBltMode(target, HALFTONE);
+        SetBrushOrgEx(target, 0, 0, null_mut());
+        StretchBlt(
+            target,
+            0,
+            0,
+            original.right,
+            original.bottom,
+            dc,
+            0,
+            0,
+            area.right,
+            area.bottom,
+            SRCCOPY,
+        );
+    }
+    SelectObject(dc, last);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(h, &ps);
+}

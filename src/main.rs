@@ -2,6 +2,8 @@
 mod data;
 mod dialog;
 mod local;
+mod panels;
+mod prefs;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -67,6 +69,9 @@ struct State {
     modal: bool,
     last_scan: Instant,
     queued: bool,
+    prefs: prefs::Prefs,
+    alerts: prefs::Alerts,
+    ring_value: Option<(usize, i32)>,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 impl State {
@@ -181,13 +186,15 @@ impl State {
             Hit::Switch(i) => {
                 let expected = self.active.clone();
                 let target = self.rows[i].4.clone();
+                let slot = self.rows[i].6;
                 if self.demo {
                     self.active = target;
+                    self.update_icon(false);
                     self.notify(h, "演示模式 · 已模拟切换");
                     return;
                 }
                 self.job(h, "正在验证并切换…", move || {
-                    local::switch(i + 1, &expected, &target)?;
+                    local::switch(slot, &expected, &target)?;
                     Ok("已切换 · 现有会话可能需重开")
                 })
             }
@@ -246,7 +253,8 @@ impl State {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         if !self.shown {
-            self.scan()
+            self.scan();
+            self.update_icon(false);
         }
         self.shown = true;
         self.leave = None;
@@ -269,7 +277,8 @@ impl State {
             AppendMenuW(m, MF_STRING, id, wide(t).as_ptr());
         };
         add(1, "立即刷新");
-        add(2, "编辑账号设置");
+        add(9, "设置与账号管理");
+        add(2, "高级配置文件");
         add(6, "添加 Codex · 官方登录");
         add(7, "导入或更新 auth.json…");
         if data::root().join("original.dpapi").exists() {
@@ -281,8 +290,8 @@ impl State {
         add(5, "Windows 凭据管理器");
         add(3, "查看使用说明");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
-        for i in 1..=self.rows.iter().filter(|r| r.0 == "Codex").count().min(20) {
-            let r = &self.rows[i - 1];
+        for r in self.rows.iter().filter(|r| r.0 == "Codex" && r.6 > 0) {
+            let i = r.6;
             let label = self.aliases[&r.4]
                 .as_str()
                 .unwrap_or(&r.1)
@@ -309,6 +318,13 @@ impl State {
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
         DestroyMenu(m);
         PostMessageW(h, WM_NULL, 0, 0);
+        self.command(h, id)
+    }
+    unsafe fn command(&mut self, h: HWND, id: i32) {
+        if id == 9 {
+            PostMessageW(h, OPEN_MENU, 0, 0);
+            return;
+        }
         if self.demo && id > 1 && id != 4 {
             self.notify(h, "演示模式，不修改配置");
             return;
@@ -337,6 +353,7 @@ impl State {
                     Ok("已恢复原登录")
                 })
             }
+            200 => self.job(h, "等待 Antigravity 授权…", || panels::add_ag()),
             101..=110 => self.job(h, "等待 Antigravity 登录…", move || {
                 if data::login_ag(id as usize - 100) {
                     Ok("登录完成")
@@ -369,7 +386,10 @@ impl State {
             }
             11..=30 => {
                 let i = id as usize - 10;
-                let old = self.rows[i - 1].4.clone();
+                let Some(row) = self.rows.iter().find(|r| r.0 == "Codex" && r.6 == i) else {
+                    return;
+                };
+                let old = row.4.clone();
                 self.job(h, "等待浏览器授权…", move || {
                     data::login(i, &old)?;
                     Ok("独立授权已更新")
@@ -380,7 +400,16 @@ impl State {
     }
     unsafe fn dispatch(&mut self, h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
         match msg {
-            OPEN_MENU => self.menu(h),
+            WM_TIMER if w == 5 => {
+                if !self.demo {
+                    let next = local::active();
+                    if next != self.active {
+                        self.active = next;
+                        InvalidateRect(h, null(), 0);
+                    }
+                    self.update_icon(false);
+                }
+            }
             WM_TIMER if w == 4 => {
                 self.notice.clear();
                 KillTimer(h, 4);
@@ -461,6 +490,7 @@ impl State {
                 if self.last_scan.elapsed().as_secs() >= 5 && !self.demo {
                     let prev = (self.active.clone(), self.model.clone());
                     self.scan();
+                    self.update_icon(false);
                     if prev.0 != self.active || prev.1 != self.model {
                         InvalidateRect(h, null(), 0);
                     }
@@ -501,12 +531,15 @@ impl State {
             DONE => {
                 if let Some(rows) = RESULT.lock().unwrap().take() {
                     self.rows = rows;
+                    self.prefs.sort(&mut self.rows);
                 }
                 self.offset = self.offset.min(self.rows.len() - self.visible());
                 self.down = Hit::None;
                 self.hovered = Hit::None;
                 self.busy = false;
                 self.scan();
+                self.update_icon(false);
+                self.alerts();
                 if self.notice.is_empty() {
                     let fails = self
                         .rows
@@ -533,7 +566,11 @@ impl State {
             }
             LOGGED => {
                 self.job = None;
+                if !self.demo {
+                    self.prefs = prefs::Prefs::load();
+                }
                 self.scan();
+                self.update_icon(false);
                 if let Some(outcome) = JOB.lock().unwrap().take() {
                     let msg = match outcome {
                         Ok(m) | Err(m) => m,
@@ -580,6 +617,10 @@ impl State {
     }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == OPEN_MENU {
+        panels::settings(h);
+        return 0;
+    }
     if m == EDIT || m == PICK {
         let entry = STATE.with(|s| {
             let mut borrow = s.try_borrow_mut().ok()?;
@@ -602,7 +643,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         });
         if let Some((provider, id, initial)) = entry {
             let name = if m == EDIT {
-                dialog::alias(h, &provider, &initial)
+                panels::alias(h, &provider, &initial)
             } else {
                 None
             };
@@ -699,7 +740,7 @@ fn main() {
         tray.uID = 1;
         tray.uFlags = NIF_ICON | NIF_MESSAGE;
         tray.uCallbackMessage = TRAY;
-        tray.hIcon = paint::icon();
+        tray.hIcon = paint::icon(None);
         if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
             return;
         }
@@ -714,6 +755,7 @@ fn main() {
                     ["5h", "7d"],
                     String::new(),
                     false,
+                    0,
                 )]
             },
             dpi: 96,
@@ -749,16 +791,24 @@ fn main() {
             modal: false,
             last_scan: Instant::now(),
             queued: false,
+            prefs: prefs::Prefs::load(),
+            alerts: prefs::Alerts::load(),
+            ring_value: None,
         };
         if demo {
             state.anchor = POINT {
                 x: GetSystemMetrics(SM_CXSCREEN) - 30,
                 y: GetSystemMetrics(SM_CYSCREEN) - 5,
             };
-            state.place(h)
+            if std::env::args().any(|s| s == "--hover") {
+                state.hovered = Hit::Alias(0);
+            }
+            state.place(h);
+            state.update_icon(false);
         } else {
             state.refresh(h);
-            SetTimer(h, 1, 300000, None);
+            SetTimer(h, 1, state.prefs.interval * 60000, None);
+            SetTimer(h, 5, 30000, None);
         }
         STATE.with(|s| *s.borrow_mut() = Some(state));
         let mut msg = zeroed();

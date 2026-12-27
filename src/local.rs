@@ -319,6 +319,12 @@ pub fn install(i: usize, source: &Path, expected: &str) -> Outcome<()> {
         cfg["codex"] = json!(i);
         write_atomic(&data::config(), &serde_json::to_vec_pretty(&cfg).unwrap())?;
     }
+    let mut prefs = crate::prefs::Prefs::load();
+    let saved = prefs.removed.len();
+    prefs.removed.retain(|s| s != &format!("codex-{i}"));
+    if saved != prefs.removed.len() {
+        prefs.save()?;
+    }
     Ok(())
 }
 fn recent(home: &Path) -> Option<String> {
