@@ -29,6 +29,24 @@ pub fn fetch(name: &str, a: &Value) -> Option<Value> {
         return None;
     }
     let token = credential(key).or_else(|| std::env::var(key).ok())?;
+    authorized(name, &token, a["project"].as_str())
+}
+pub fn authorized(name: &str, token: &str, project: Option<&str>) -> Option<Value> {
+    request(name, token, project, &mut 0)
+}
+pub fn claude_usage(token: &str) -> (Value, &'static str) {
+    let mut status = 0;
+    let value = request("Claude Code", token, None, &mut status);
+    let reason = match status {
+        401 => "授权过期",
+        403 => "访问受限",
+        429 => "请求频繁",
+        0 => "网络不可用",
+        _ => "暂无额度",
+    };
+    (value.unwrap_or_default(), reason)
+}
+fn request(name: &str, token: &str, project: Option<&str>, code: &mut u32) -> Option<Value> {
     if token.is_empty() || token.chars().any(|c| c.is_control()) {
         return None;
     }
@@ -56,13 +74,16 @@ pub fn fetch(name: &str, a: &Value) -> Option<Value> {
             "cloudcode-pa.googleapis.com",
             "/v1internal:retrieveUserQuota",
             format!("{auth}\r\nContent-Type: application/json"),
-            serde_json::json!({"project":a["project"].as_str()?}).to_string(),
+            project.filter(|p| !p.is_empty()).map_or_else(
+                || "{}".into(),
+                |p| serde_json::json!({"project":p}).to_string(),
+            ),
         ),
         _ => return None,
     };
     unsafe {
         let session = handle(WinHttpOpen(
-            wide("QuotaLeaf/0.4").as_ptr(),
+            wide("QuotaLeaf/0.5").as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -107,16 +128,15 @@ pub fn fetch(name: &str, a: &Value) -> Option<Value> {
         {
             return None;
         }
-        let mut status = 0u32;
         if WinHttpQueryHeaders(
             req.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             null(),
-            (&mut status as *mut u32).cast(),
+            (code as *mut u32).cast(),
             &mut 4,
             std::ptr::null_mut(),
         ) == 0
-            || status != 200
+            || *code != 200
         {
             return None;
         }

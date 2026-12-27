@@ -38,7 +38,6 @@ enum Action {
     Confirm(usize),
     Forget,
     Restore(usize),
-    Enable(usize),
 }
 #[derive(Clone, Copy)]
 struct Area(i32, i32, i32, i32);
@@ -63,6 +62,8 @@ struct Panel {
     msg: String,
     forget: bool,
     refresh: bool,
+    installed: [bool; 6],
+    scanning: bool,
 }
 impl Panel {
     fn new(page: Page) -> Self {
@@ -87,6 +88,8 @@ impl Panel {
             msg: String::new(),
             forget: false,
             refresh: false,
+            installed: [false; 6],
+            scanning: false,
         }
     }
     fn size(&self) -> (i32, i32) {
@@ -122,6 +125,35 @@ impl Panel {
             self.rows.len()
         }
     }
+    fn sync_rows(&mut self, state: &State) {
+        let mut rows = state.rows.clone();
+        self.prefs.sort(&mut rows);
+        let mut seen = HashSet::new();
+        rows.retain(|r| r.0 != "QuotaLeaf" && seen.insert(r.uid()));
+        self.active = state.active.clone();
+        self.rows = rows;
+    }
+    fn scan_result(&mut self, state: &State) {
+        self.scanning = false;
+        self.sync_rows(state);
+        self.installed = connect::availability();
+        if matches!(self.page, Page::Accounts | Page::Add) {
+            self.to(if self.rows.is_empty() {
+                Page::Add
+            } else {
+                Page::Accounts
+            });
+        }
+        self.msg = if self.rows.is_empty() {
+            if state.rows.iter().any(|r| r.1 == "配置格式错误") {
+                "配置格式错误，请检查高级配置".into()
+            } else {
+                "未检测到登录，请选择服务添加账号".into()
+            }
+        } else {
+            format!("检测完成 · 正在监控 {} 个账号", self.rows.len())
+        };
+    }
     fn to(&mut self, page: Page) {
         self.controls.clear();
         self.page = page;
@@ -132,7 +164,7 @@ impl Panel {
     fn remove(&mut self, i: usize) -> local::Outcome<()> {
         let r = &self.rows[i];
         let uid = r.uid();
-        let del = self.forget && r.0 == "Codex" && !r.4.is_empty();
+        let del = self.forget && r.0 == "Codex" && r.6 > 0 && !r.4.is_empty();
         let prefs = self.prefs.clone();
         self.prefs.removed.push(uid.clone());
         self.prefs.order.retain(|k| k != &uid);
@@ -233,27 +265,23 @@ impl Panel {
                 self.to(Page::Accounts);
                 self.msg = "关闭设置后重新查询".into();
             }
-            Action::Enable(i) => {
-                if !self.demo {
-                    let mut cfg = data::read(data::config());
-                    let Some(entry) = cfg["accounts"].get_mut(i) else {
-                        return Err("请先配置此服务");
-                    };
-                    if !entry.is_object() {
-                        return Err("配置格式错误");
-                    }
-                    entry["enabled"] = Value::Bool(true);
-                    local::write_atomic(
-                        &data::config(),
-                        &serde_json::to_vec_pretty(&cfg).unwrap(),
-                    )?;
-                }
-                self.refresh = true;
-                self.msg = "已启用，请使用凭据管理器配置授权".into()
-            }
             Action::Command(id) => {
                 if self.demo {
                     self.msg = "演示模式不会修改登录或打开外部程序".into()
+                } else if (300..=305).contains(&id) {
+                    connect::open_guide((id - 300) as usize);
+                    self.msg = "安装后点击「检测本机」，或重启组件".into();
+                } else if id == 201 {
+                    STATE.with(|s| {
+                        if let Some(st) = s.borrow_mut().as_mut() {
+                            if !st.busy {
+                                st.refresh(GetWindow(h, GW_OWNER))
+                            }
+                        }
+                    });
+                    self.scanning = true;
+                    self.msg = "正在检测本机登录…".into();
+                    SetTimer(h, 20, 250, None);
                 } else {
                     self.command = id;
                     EndDialog(h, 1);
@@ -275,9 +303,20 @@ impl Panel {
     }
 }
 
-pub fn add_ag() -> local::Outcome<&'static str> {
+pub fn add_ag(linked: bool) -> local::Outcome<&'static str> {
     let cfg = data::read(data::config());
-    let index = data::ag_count(&cfg) + 1;
+    let previous = cfg["agy_profiles"].as_u64().unwrap_or(1).clamp(1, 10) as usize;
+    let index = if !linked
+        && previous == 1
+        && !connect::signed_ag(1)
+        && !prefs::Prefs::load()
+            .removed
+            .contains(&"agy:账号 01".to_owned())
+    {
+        1
+    } else {
+        previous + 1
+    };
     if index > 10 {
         return Err("最多 10 个 Antigravity 账号");
     }
@@ -293,7 +332,7 @@ pub fn add_ag() -> local::Outcome<&'static str> {
     local::write_atomic(&data::config(), &serde_json::to_vec_pretty(&cfg).unwrap())?;
     Ok("已添加 Antigravity")
 }
-pub unsafe fn settings(h: HWND) {
+pub unsafe fn settings(h: HWND, page: usize, reason: isize) {
     let panel = STATE.with(|s| {
         let mut b = s.try_borrow_mut().ok()?;
         let state = b.as_mut()?;
@@ -304,18 +343,35 @@ pub unsafe fn settings(h: HWND) {
             state.notify(h, "请等待账号操作完成");
             return None;
         }
-        let mut p = Panel::new(Page::General);
+        let mut p = Panel::new(match page {
+            1 => Page::Accounts,
+            2 => Page::Add,
+            _ => Page::General,
+        });
+        p.installed = if state.demo {
+            [true, true, true, false, true, false]
+        } else {
+            connect::availability()
+        };
         p.prefs = state.prefs.clone();
         p.demo = state.demo;
-        p.active = state.active.clone();
         p.aliases = state.aliases.clone();
-        let mut seen = HashSet::new();
-        p.rows = state
-            .rows
-            .iter()
-            .filter(|r| r.0 != "QuotaLeaf" && seen.insert(r.uid()))
-            .cloned()
-            .collect();
+        p.sync_rows(state);
+        let count = p.rows.len();
+        p.msg = match reason {
+            2 if count == 0 => "尚未检测到账号，请重新检测".into(),
+            2 => format!("已完成授权 · 正在监控 {count} 个账号"),
+            3 => state.notice.clone(),
+            _ => String::new(),
+        };
+        if reason == 4 || (state.busy && count == 0 && reason == 0) {
+            if state.busy {
+                p.scanning = true;
+                p.msg = "正在检测本机登录…".into()
+            } else {
+                p.scan_result(state)
+            }
+        }
         state.modal = true;
         Some(p)
     });
@@ -448,6 +504,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
                 (&2i32 as *const i32).cast(),
                 4,
             );
+            if p.scanning {
+                SetTimer(h, 20, 250, None);
+            }
             if p.page == Page::Alias {
                 let edit = CreateWindowExW(
                     0,
@@ -487,6 +546,20 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
             }
             InvalidateRect(h, null(), 0);
             return 0;
+        }
+        WM_TIMER if w == 20 && p.scanning => {
+            if !matches!(p.page, Page::Remove(_)) && p.press == Action::None {
+                STATE.with(|s| {
+                    if let Ok(b) = s.try_borrow() {
+                        if let Some(st) = b.as_ref().filter(|s| !s.busy) {
+                            KillTimer(h, 20);
+                            p.scan_result(st);
+                            InvalidateRect(h, null(), 0);
+                        }
+                    }
+                })
+            }
+            return 1;
         }
         WM_CTLCOLOREDIT => {
             let dc = w as HDC;
@@ -856,7 +929,7 @@ impl Canvas {
         );
         if !p.prefs.removed.is_empty() {
             self.button(
-                Area(239, 78, 114, 34),
+                Area(180, 78, 78, 34),
                 Action::Page(Page::Hidden),
                 "已移除",
                 self.muted,
@@ -865,7 +938,15 @@ impl Canvas {
             );
         }
         self.button(
-            Area(361, 78, 123, 34),
+            Area(264, 78, 92, 34),
+            Action::Command(201),
+            "检测本机",
+            self.blue,
+            mix(self.bg, self.blue, 0.09),
+            13,
+        );
+        self.button(
+            Area(362, 78, 122, 34),
             Action::Page(Page::Add),
             "＋ 添加账号",
             0xffffff,
@@ -874,7 +955,20 @@ impl Canvas {
         );
         self.rect(Area(24, 125, 460, 295), 15, self.box_bg);
         if p.rows.is_empty() {
-            self.label(40, 264, 428, 15, 600, self.fg, true, "暂无监控账号");
+            self.label(
+                40,
+                264,
+                428,
+                15,
+                600,
+                self.fg,
+                true,
+                if p.scanning {
+                    "正在检测本机登录…"
+                } else {
+                    "暂无监控账号"
+                },
+            );
             self.label(
                 40,
                 292,
@@ -883,7 +977,11 @@ impl Canvas {
                 400,
                 self.muted,
                 true,
-                "添加一个账号，或等待首次刷新完成",
+                if p.scanning {
+                    "检测完成后，已登录的账号会自动加入"
+                } else {
+                    "选择「添加账号」开始登录，或重新检测本机"
+                },
             );
         }
         for (i, r) in p.rows.iter().enumerate().skip(p.first).take(5) {
@@ -925,8 +1023,17 @@ impl Canvas {
                 self.hint(229, y + 20, 20, "✎");
             }
             let active = editable && r.4 == p.active;
-            let context = if active {
+            let linked = r.4.contains(":local-") || (r.0 == "Codex" && r.6 == 0);
+            let context = if r.0 == "Claude Code" && linked && r.2.iter().all(Option::is_none) {
+                r.1.rsplit(" · ").next().unwrap_or("暂无额度")
+            } else if r.2.iter().all(Option::is_none) {
+                "暂无额度"
+            } else if active && linked {
+                "本机当前"
+            } else if active {
                 "当前"
+            } else if linked || (r.0 == "Antigravity" && r.6 == 1) {
+                "已登录"
             } else if r.0 == "Codex" {
                 if r.5 {
                     "可续期"
@@ -939,21 +1046,18 @@ impl Canvas {
                 "已启用"
             };
             self.hint(83, y + 41, 179, &format!("{} · {}", r.0, context));
-            let auth = match r.0.as_str() {
-                "Codex" => 10 + r.6 as i32,
-                "Antigravity" => 100 + r.6 as i32,
-                _ => 5,
+            let (auth, label) = match r.0.as_str() {
+                "Codex" if r.6 == 0 => (10, "独立登录"),
+                "Codex" => (10 + r.6 as i32, "重新授权"),
+                "Antigravity" => (100 + r.6 as i32, "重新授权"),
+                "Claude Code" if linked => (400 + r.6 as i32, "重新登录"),
+                _ if linked || p.demo => (201, "重新检测"),
+                _ => (5, "凭据"),
             };
             self.button(
                 Area(253, y + 14, 76, 31),
                 Action::Command(auth),
-                if !editable {
-                    "登录"
-                } else if r.0 == "Codex" || r.0 == "Antigravity" {
-                    "重新授权"
-                } else {
-                    "凭据"
-                },
+                label,
                 self.blue,
                 mix(self.blue, self.box_bg, 0.92),
                 12,
@@ -1017,55 +1121,101 @@ impl Canvas {
         }
     }
     unsafe fn add(&mut self, p: &Panel) {
-        self.label(26, 94, 350, 17, 600, self.fg, false, "添加监控账号");
-        self.rect(Area(24, 123, 460, 165), 15, self.box_bg);
-        for (i, (name, button, id)) in [
-            ("Codex · 官方登录", "登录", 6),
-            ("Codex · 独立授权文件", "导入", 7),
-            ("Antigravity · 官方 CLI", "登录", 200),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = 151 + i as i32 * 55;
-            self.title(42, y, 280, name);
-            self.button(
-                Area(377, y - 16, 89, 32),
-                Action::Command(*id),
-                button,
-                self.blue,
-                mix(self.box_bg, self.blue, 0.1),
-                13,
-            );
-        }
+        self.label(26, 87, 250, 18, 700, self.fg, false, "添加账号");
+        self.button(
+            Area(376, 72, 108, 32),
+            Action::Command(201),
+            "检测本机",
+            self.blue,
+            mix(self.bg, self.blue, 0.09),
+            13,
+        );
         self.hint(
             26,
-            310,
-            450,
-            "其他服务使用 Windows 凭据管理器中对应的访问凭据。",
+            116,
+            455,
+            "选择服务，在官方页面或客户端完成登录，账号会自动加入。",
         );
-        self.rect(Area(24, 332, 460, 98), 15, self.box_bg);
-        for (i, (name, idx, enabled)) in extras(p.demo).iter().take(4).enumerate() {
-            let x = 36 + (i as i32 % 2) * 220;
-            let y = 343 + i as i32 / 2 * 42;
-            let label = if *enabled {
-                format!("✓ {name}")
+        let tones = [self.green, self.blue, 0xd57249, 0x8170e7, 0x487acb, self.fg];
+        for (i, name) in connect::PROVIDERS.iter().enumerate() {
+            let x = 24 + (i % 2) as i32 * 235;
+            let y = 139 + (i / 2) as i32 * 86;
+            let installed = p.installed[i];
+            let linked = p.rows.iter().any(|r| r.0 == *name);
+            let act = Action::Command(if installed {
+                connect::LOGIN[i]
             } else {
-                format!("＋ {name}")
-            };
-            self.button(
-                Area(x, y, 211, 34),
-                if *enabled {
-                    Action::Command(5)
+                300 + i as i32
+            });
+            let button = if !installed {
+                "安装指引"
+            } else if linked && i <= 2 {
+                "登录其他账号"
+            } else if i == 3 {
+                if linked {
+                    "客户端内 /auth"
                 } else {
-                    Action::Enable(*idx)
-                },
-                &label,
-                self.blue,
-                self.bg,
-                12,
+                    "打开客户端"
+                }
+            } else if linked {
+                "重新登录"
+            } else {
+                "官方登录"
+            };
+            let area = Area(x, y, 225, 76);
+            let highlight = if self.down == act {
+                0.18
+            } else if self.hover == act {
+                0.08
+            } else {
+                0.
+            };
+            let surface = mix(self.box_bg, self.blue, highlight);
+            self.rect(area, 14, surface);
+            let tone = tones[i];
+            self.rect(Area(x + 14, y + 19, 38, 38), 12, mix(surface, tone, 0.12));
+            self.label(
+                x + 14,
+                y + 38,
+                38,
+                16,
+                700,
+                tone,
+                true,
+                ["C", "A", "Cl", "G", "Co", "Cu"][i],
             );
+            self.label(x + 64, y + 26, 135, 15, 600, self.fg, false, name);
+            self.label(
+                x + 64,
+                y + 50,
+                138,
+                12,
+                500,
+                if installed { self.blue } else { self.muted },
+                false,
+                button,
+            );
+            self.label(
+                x + 194,
+                y + 38,
+                21,
+                19,
+                400,
+                self.muted,
+                true,
+                if installed { "›" } else { "↗" },
+            );
+            self.controls.push((area, act));
         }
+        self.hint(26, 427, 245, "已有 Codex 授权文件？");
+        self.button(
+            Area(319, 410, 165, 34),
+            Action::Command(7),
+            "导入 auth.json",
+            self.blue,
+            self.line,
+            13,
+        );
     }
     unsafe fn hidden(&mut self, p: &Panel) {
         self.label(26, 95, 350, 17, 600, self.fg, false, "已移除的监控项");
@@ -1074,6 +1224,14 @@ impl Canvas {
             let y = 155 + (i - p.first) as i32 * 59;
             let label = if let Some(n) = k.strip_prefix("codex-") {
                 format!("Codex · 账号 {n}")
+            } else if k.starts_with("Codex:") {
+                format!(
+                    "Codex · {}",
+                    p.aliases[k]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("本机登录")
+                )
             } else if let Some(n) = k.strip_prefix("agy:") {
                 format!("Antigravity · {n}")
             } else {
@@ -1125,7 +1283,7 @@ impl Canvas {
             true,
             "保留的登录可以在「已移除」中恢复监控。",
         );
-        if r.0 == "Codex" && !r.4.is_empty() && r.4 != p.active {
+        if r.0 == "Codex" && r.6 > 0 && !r.4.is_empty() && r.4 != p.active {
             self.toggle(
                 326,
                 "同时删除组件内的登录文件",
@@ -1177,7 +1335,7 @@ impl Canvas {
             match p.page {
                 Page::General => "更改自动保存",
                 Page::Accounts => "点击名称编辑备注，使用箭头排序",
-                Page::Add => "启用服务后可点击名称管理凭据",
+                Page::Add => "未安装客户端时可先查看官方安装指引",
                 _ => "",
             }
         };
@@ -1237,20 +1395,6 @@ impl Canvas {
             ),
         }
     }
-}
-fn extras(demo: bool) -> Vec<(String, usize, bool)> {
-    let cfg = if demo {
-        serde_json::from_str(include_str!("../accounts.example.json")).unwrap()
-    } else {
-        data::read(data::config())
-    };
-    cfg["accounts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(i, v)| Some((v["provider"].as_str()?.into(), i, v["enabled"] == true)))
-        .collect()
 }
 unsafe fn draw(h: HWND, p: &mut Panel) {
     let mut ps = zeroed();

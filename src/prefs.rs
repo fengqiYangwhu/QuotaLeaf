@@ -82,7 +82,7 @@ impl Prefs {
 }
 impl Row {
     pub fn uid(&self) -> String {
-        if self.0 == "Codex" {
+        if self.0 == "Codex" && self.6 > 0 {
             format!("codex-{}", self.6)
         } else {
             self.4.clone()

@@ -194,6 +194,12 @@ pub unsafe fn draw(h: HWND, s: &State) {
         let y = 62 + i as i32 * 65;
         divider(y);
         let index = i + s.offset;
+        if r.0 == "QuotaLeaf" {
+            text(18, y + 32, 228, 14, true, fg, &r.1);
+            pill(Hit::Menu, 264, y + 32, 111, blue, 0.09);
+            text(283, y + 32, 96, 13, true, blue, "＋ 添加账号");
+            continue;
+        }
         let hit = Hit::Alias(index);
         let editable = !r.4.is_empty();
         let codex = r.0 == "Codex";
@@ -202,7 +208,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
             pill(hit, 9, y + 32, if codex { 112 } else { 169 }, blue, 0.)
         }
         let label = if let Some(a) = alias {
-            if r.0 == "Antigravity" {
+            if r.0 == "Antigravity" || (r.0 == "Claude Code" && r.2.iter().all(Option::is_none)) {
                 format!("{a} · {}", r.1.split_once(" · ").map(|t| t.1).unwrap_or(""))
             } else {
                 a.to_owned()
@@ -237,7 +243,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
         }
         if codex && editable {
             let current = r.4 == s.active;
-            let unknown = s.active.is_empty();
+            let unknown = s.active.is_empty() || (r.6 == 0 && !current);
             let c = if current {
                 if night {
                     0x4ae8bc

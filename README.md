@@ -2,7 +2,7 @@
 
 Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
-[下载 v0.4.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.4.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
+[下载 v0.5.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.5.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
 
 <img src="preview/tray.png" width="394" alt="浅色托盘弹窗，使用合成示例数据">
 
@@ -11,9 +11,26 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 ## 开始使用
 
 1. 退出旧版，运行未签名的单文件 EXE。若 Windows 将图标收进「显示隐藏的图标」，可把双色圆环拖到时钟旁。悬停展开，移入面板可继续查看，移开约半秒收起。单击托盘图标固定，再单击关闭。超过六行时滚轮翻页，也能点击左下角翻页。
-2. **Codex** 使用官方 codex.exe 的 app-server。先确认 where.exe codex.exe 能找到它。右键选择「添加 Codex · 官方登录」或「导入或更新 auth.json」。初始两个位置可以分别登录。通过官方 CLI 独立登录后，续期由对应目录的 Codex CLI 处理。取消登录或所选账号不匹配时保留旧授权。
-3. **Antigravity** 通过官方 agy.exe usage --json 直接读取 Gemini 和有有效窗口的第三方模型池。默认查找 %USERPROFILE%\\.gemini\\bin\\agy.exe 或 PATH。第一个配置使用系统 agy 登录，右键可打开 agy login。额外配置可设置 agy_profiles（1–10），用独立的用户目录启动 CLI，属于实验功能。若 CLI 版本共享系统登录，请核实账号是否重复。
-4. 右键「高级配置文件」打开 %LOCALAPPDATA%\\QuotaLeaf\\accounts.json。保存后在托盘菜单刷新。codex 为账号数量（0–20），antigravity 控制是否调用 agy。默认每五分钟刷新。未启用的可选服务不请求网络。
+2. 首次启动会自动检测本机已登录的客户端。找到账号后进入账号管理，没有找到则直接进入添加页。以后每次启动和刷新都会检测。托盘右键可选「重新检测本机登录」。
+3. 在「账号管理 → 添加账号」选择服务，按官方登录页面或客户端提示操作。完成授权后自动核验并刷新账号列表。缺少客户端时，点「安装指引」打开官方页面，安装后重新检测。如果安装程序修改了 PATH，可能需要重启组件。
+4. 移除账号后，自动检测不会将该来源加回来。可在「已移除」中恢复监控。已有别名和排序会保留。默认每 5 分钟刷新。
+
+<img src="preview/add.png" width="508" alt="添加账号，展示模拟的客户端安装情况">
+
+### 登录方式
+
+| 服务 | 自动识别与手动登录 | 注意事项 |
+|---|---|---|
+| Codex | 识别当前 ChatGPT 文件登录和组件内的独立账号。点击卡片打开 Codex 官方登录，另可导入 auth.json | 按账号 ID 去重。需要 Codex CLI，通过 app-server 查询 |
+| Antigravity | agy login --status 确认登录，agy usage --json 获取额度。点击后运行 agy login | 首个位置使用本机登录，后续使用独立目录，最多 10 个。不同 CLI 版本可能共享系统登录 |
+| Claude Code | 识别 Claude.ai 订阅登录。添加账号使用单独的 CLAUDE_CONFIG_DIR，行内「重新登录」在该行对应的客户端配置中操作 | 授权过期时保留可识别的账号并显示提示。额度读取依赖 usage 权限 |
+| Gemini CLI | 检测当前 Google 登录。点击后打开 Gemini CLI，按提示登录或输入 /auth | 可能需要配置 GOOGLE_CLOUD_PROJECT。切换登录将改变当前 CLI 账号 |
+| Copilot | 通过 GitHub CLI 的网页登录和 Copilot 接口核验 | 仅登录 GitHub 不保证有 Copilot 权限。登录会影响 gh 的当前账号 |
+| Cursor | 通过 Cursor Agent CLI 登录和检测状态 | 仅识别 CLI 登录，额度需要单独配置高级来源 |
+
+组件不读取浏览器 Cookie 库，不接收网站密码。仅在网页上登录、只登录了桌面 IDE 或使用了非标准客户端时，可能无法识别。识别到登录也可能没有可读的额度，面板会保留状态并用横线表示缺失读数。不会把缺失数据当成 0%。
+
+右键「高级配置文件」可打开 %LOCALAPPDATA%\\QuotaLeaf\\accounts.json。codex 是扫描的独立账号位置上限（0–20），不包含当前本机登录。antigravity 控制是否查询 agy。已有手动高级来源时，会跳过同服务的默认本机来源。
 
 ## 设置与账号管理
 
@@ -33,10 +50,11 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 - 点击名称或铅笔设置别名，Enter 保存，Esc 取消，清空恢复默认。Codex 的备注绑定账号 ID，Antigravity 绑定 CLI 配置位置，可选服务绑定配置来源。备注仅保存在本机 aliases.json。
 - 「当前」匹配 CODEX_HOME（默认为 %USERPROFILE%\\.codex）的 auth.json。标题下显示最近更新的未归档用户会话模型，找不到时回退到配置的默认模型。多会话时不一定是前台窗口正在使用的模型。
+- 新发现的本机 Codex 直接使用官方登录。检测时不复制刷新令牌。第一次主动切走时，若该账号还没有独立位置，组件会保留仅含访问授权的临时账号，方便继续监控。建议点击「独立登录」授权同一账号以支持续期。
 - 「切换」先查询目标账号验证可用性，然后保存 Windows DPAPI 加密备份、核对当前登录、替换本地 auth.json 并回读验证。只写目标访问数据，刷新令牌留在组件的独立目录。若无法识别本地 ChatGPT 登录则不提供切换。切换影响本地新请求，正在运行的 Codex 实例可能需要重新打开，不会强制重启。可通过托盘菜单恢复之前备份的完整登录。
 - QuotaLeaf 不读写 CC Switch，也不与其他切号器同步选中项。请避免同时用多个工具切换同一份登录。仅有访问令牌的旧账号到期后须更新。「临时授权 · 独立登录」可为原账号重新授权，或者导入同一账号独占的有效登录文件。不要让两个程序共用同一个轮换中的刷新令牌。
 
-## 额外账号（实验性）
+## 高级来源（可选）
 
 默认配置见 [accounts.example.json](accounts.example.json)。按需将对应行 enabled 改为 true。复制一行并更改 label、在 token_env 名称末尾追加 _2 等后缀即可区分多个账号。最多启用 40 个额外条目。
 
@@ -49,14 +67,14 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 | Copilot | QUOTALEAF_COPILOT | 有权调用 Copilot 用量接口的 GitHub OAuth token | 高级请求、聊天 |
 | Cursor | QUOTALEAF_CURSOR | WorkosCursorSessionToken 的值 | 套餐、Auto |
 
-四个适配器使用固定 HTTPS 域名，禁用重定向，不读取浏览器 Cookie 库，不自动续期。部分接口未公开或仅适用于特定方案，令牌过期或响应格式变化可能导致无数据。它们已通过本地样例解析测试，**尚无真实账号端到端验证**。不是上述服务的官方应用。
+四个适配器使用固定 HTTPS 域名，禁用重定向，不读取浏览器 Cookie 库，不自动续期。部分接口未公开或仅适用于特定方案，令牌过期或响应格式变化可能导致无数据。四项用量解析以模拟数据测试。QuotaLeaf 是独立开源项目。
 
 离线模式可在该账号的 JSON 对象添加 snapshot 字段，例如 "snapshot":"copilot.json"。把该服务用量接口返回的原始 JSON 放在本地设置目录，组件将只读这个文件而不联网。快照须自行更新。底部检查时间仅说明程序何时读取数据。
 
 ## 隐私与性能
 
 - 登录配置位于 %LOCALAPPDATA%\\QuotaLeaf。Codex 的标准 auth.json 包含敏感数据，请保护账号目录，不要上传。组件不会上传统计数据或调用切号器。核对模型使用 Windows 自带 SQLite 只读查询模型字段，不读取消息正文。
-- v0.4.0 已用模拟数据测试切换、冲突保护、备份恢复、别名持久化、账号排序和通知去重。通过双 Codex 及单 Antigravity CLI 本地读取验证。未用真实账户执行切换或令牌到期测试。
+- v0.5.0 已在隔离环境用模拟登录测试初次检测、添加、取消、重复账号、移除和切换。真实环境验证了 Codex 和 Antigravity 额度读取、Claude Code 登录状态。没有使用真实账号逐家执行网页登录和切号。Windows 客户端路径和不同服务的登录能力可能随版本变更。
 - Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板。旧版 C# 源码仅供查阅，不参与 Rust 构建。
 
 交互参考 [CodexBar](https://github.com/steipete/CodexBar)、[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools)、[CC Switch](https://github.com/farion1231/cc-switch)。仅在用户操作时切换本地账号，不做自动路由。

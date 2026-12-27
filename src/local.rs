@@ -46,7 +46,12 @@ pub fn info(i: usize) -> (String, bool) {
     (key(&auth), renewable(&auth))
 }
 pub fn active() -> String {
-    key(&data::read(live_home().join("auth.json")))
+    let auth = data::read(live_home().join("auth.json"));
+    if usable(&auth) {
+        key(&auth)
+    } else {
+        String::new()
+    }
 }
 pub fn aliases() -> V {
     data::read(data::root().join("aliases.json"))
@@ -206,6 +211,25 @@ pub fn switch(i: usize, expected: &str, after: &str) -> Outcome<()> {
     }) {
         return Err("不能覆盖组件的登录目录");
     }
+    // Only keep a separate access-only profile when the user explicitly
+    // switches away from a native login that has no managed profile yet.
+    let original = data::read(home.join("auth.json"));
+    if expected.is_empty() || key(&original) != expected {
+        return Err("本机账号已变化，请刷新");
+    }
+    if !(1..=20).any(|n| info(n).0 == expected)
+        && !crate::prefs::Prefs::load()
+            .removed
+            .iter()
+            .any(|k| k == expected)
+    {
+        let n = (1..=20)
+            .find(|n| !slot(*n).exists())
+            .ok_or("请先为本机账号腾出一个位置")?;
+        let access: V =
+            serde_json::from_slice(&projection(&original)?).map_err(|_| "本机授权无效")?;
+        save_profile(n, access, "")?;
+    }
     let record = data::root().join("projection.json");
     let prev = fs::read(&record).ok();
     let out = projection(&auth)?;
@@ -289,6 +313,12 @@ pub fn import(i: usize, source: &Path) -> Outcome<&'static str> {
 pub fn install(i: usize, source: &Path, expected: &str) -> Outcome<()> {
     let _guard = data::PROFILE_IO.lock().map_err(|_| "授权文件正在更新")?;
     let v = data::read(source.to_owned());
+    save_profile(i, v, expected)
+}
+fn save_profile(i: usize, v: V, expected: &str) -> Outcome<()> {
+    if !(1..=20).contains(&i) {
+        return Err("账号位置无效");
+    }
     if renewable(&v)
         && data::read(live_home().join("auth.json"))["tokens"]["refresh_token"]
             == v["tokens"]["refresh_token"]
@@ -315,14 +345,22 @@ pub fn install(i: usize, source: &Path, expected: &str) -> Outcome<()> {
     }
     fs::create_dir_all(path.parent().unwrap()).map_err(|_| "创建目录失败")?;
     write_atomic(&path, &serde_json::to_vec_pretty(&v).unwrap())?;
-    if (i as u64) > cfg["codex"].as_u64().unwrap_or(2) {
+    if (i as u64) > cfg["codex"].as_u64().unwrap_or(0) {
         cfg["codex"] = json!(i);
         write_atomic(&data::config(), &serde_json::to_vec_pretty(&cfg).unwrap())?;
     }
     let mut prefs = crate::prefs::Prefs::load();
     let saved = prefs.removed.len();
-    prefs.removed.retain(|s| s != &format!("codex-{i}"));
-    if saved != prefs.removed.len() {
+    let uid = format!("codex-{i}");
+    prefs.removed.retain(|s| s != &uid && s != &id);
+    let mut reordered = false;
+    for key in &mut prefs.order {
+        if *key == id {
+            *key = uid.clone();
+            reordered = true;
+        }
+    }
+    if saved != prefs.removed.len() || reordered {
         prefs.save()?;
     }
     Ok(())
@@ -489,7 +527,23 @@ mod tests {
     #[ignore = "uses local signed-in profiles to verify the CLI integrations"]
     fn local_profiles() {
         let initial = active();
-        let rows = data::load();
+        assert!(data::query(0).is_some(), "Native login was not recognized");
+        let rows = data::discover(false);
+        for name in crate::connect::PROVIDERS {
+            let mut accounts = std::collections::HashSet::new();
+            let mut with_usage = std::collections::HashSet::new();
+            for row in rows.iter().filter(|row| row.0 == name) {
+                accounts.insert(row.uid());
+                if row.2.iter().any(Option::is_some) {
+                    with_usage.insert(row.uid());
+                }
+            }
+            println!(
+                "{name} accounts={}, usage={}",
+                accounts.len(),
+                with_usage.len()
+            );
+        }
         assert!(!initial.is_empty());
         assert_eq!(initial, active());
         assert!(rows.iter().any(|r| r.4 == initial));

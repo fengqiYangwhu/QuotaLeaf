@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod connect;
 mod data;
 mod dialog;
 mod local;
@@ -69,6 +70,9 @@ struct State {
     modal: bool,
     last_scan: Instant,
     queued: bool,
+    // Provider whose login must appear in the next discovery result.
+    pending_login: Option<usize>,
+    login_complete: bool,
     prefs: prefs::Prefs,
     alerts: prefs::Alerts,
     ring_value: Option<(usize, i32)>,
@@ -108,11 +112,15 @@ impl State {
         let Some(r) = self.rows.get(idx) else {
             return Hit::None;
         };
+        if r.0 == "QuotaLeaf" {
+            return Hit::Menu;
+        }
         if x < (if r.0 == "Codex" { 123 } else { 181 }) && !r.4.is_empty() {
             return Hit::Alias(idx);
         }
         if (124..184).contains(&x)
             && r.0 == "Codex"
+            && r.6 > 0
             && !self.active.is_empty()
             && !r.4.is_empty()
             && r.4 != self.active
@@ -178,7 +186,16 @@ impl State {
             }
             Hit::Next => self.scroll(h, false),
             Hit::Menu => {
-                PostMessageW(h, OPEN_MENU, 0, 0);
+                PostMessageW(
+                    h,
+                    OPEN_MENU,
+                    if self.rows.iter().all(|r| r.0 == "QuotaLeaf") {
+                        2
+                    } else {
+                        0
+                    },
+                    0,
+                );
             }
             Hit::Alias(i) => {
                 PostMessageW(h, EDIT, i, 0);
@@ -279,7 +296,8 @@ impl State {
         add(1, "立即刷新");
         add(9, "设置与账号管理");
         add(2, "高级配置文件");
-        add(6, "添加 Codex · 官方登录");
+        add(31, "添加账号…");
+        add(201, "重新检测本机登录");
         add(7, "导入或更新 auth.json…");
         if data::root().join("original.dpapi").exists() {
             add(8, "恢复切号前的原始登录");
@@ -321,6 +339,10 @@ impl State {
         self.command(h, id)
     }
     unsafe fn command(&mut self, h: HWND, id: i32) {
+        if id == 31 {
+            PostMessageW(h, OPEN_MENU, 2, 0);
+            return;
+        }
         if id == 9 {
             PostMessageW(h, OPEN_MENU, 0, 0);
             return;
@@ -329,7 +351,40 @@ impl State {
             self.notify(h, "演示模式，不修改配置");
             return;
         }
+        if (300..=305).contains(&id) {
+            connect::open_guide((id - 300) as usize);
+            return;
+        }
+        if (self.job.is_some() || self.login_complete)
+            && matches!(id,6..=8 | 10..=30 | 101..=110 | 200..=205 | 400..=420)
+        {
+            self.notify(h, "正在处理账号，请稍候");
+            return;
+        }
+        if id == 201 {
+            self.notify(h, "正在检测本机登录…");
+            if !self.busy {
+                self.refresh(h)
+            }
+            PostMessageW(h, OPEN_MENU, 1, 4);
+            return;
+        }
+        if matches!(id,6|10..=30|101..=110|200|202..=205 | 400..=420) {
+            self.pending_login = Some(match id {
+                101..=110 | 200 => 1,
+                202..=205 => (id - 200) as usize,
+                400..=420 => 2,
+                _ => 0,
+            });
+            self.login_complete = false;
+        }
         match id {
+            400..=420 => self.job(h, "等待 Claude Code 登录…", move || {
+                connect::reconnect_claude((id - 400) as usize)
+            }),
+            202..=205 => self.job(h, "等待官方客户端授权…", move || {
+                connect::login_extra((id - 200) as usize)
+            }),
             1 => self.click(h, Hit::Refresh),
             7 => {
                 let slot = (1..=20).find(|i| !local::slot(*i).exists()).unwrap_or(21);
@@ -343,7 +398,9 @@ impl State {
                         Ok("账号已添加")
                     })
                 } else {
-                    self.notify(h, "最多添加 20 个账号")
+                    self.pending_login = None;
+                    self.notify(h, "最多添加 20 个账号");
+                    PostMessageW(h, OPEN_MENU, 2, 3);
                 }
             }
             8 => {
@@ -353,7 +410,12 @@ impl State {
                     Ok("已恢复原登录")
                 })
             }
-            200 => self.job(h, "等待 Antigravity 授权…", || panels::add_ag()),
+            200 => {
+                let linked = self.rows.iter().any(|r| r.0 == "Antigravity");
+                self.job(h, "等待 Antigravity 授权…", move || {
+                    panels::add_ag(linked)
+                })
+            }
             101..=110 => self.job(h, "等待 Antigravity 登录…", move || {
                 if data::login_ag(id as usize - 100) {
                     Ok("登录完成")
@@ -384,9 +446,11 @@ impl State {
             4 => {
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
-            11..=30 => {
+            10..=30 => {
                 let i = id as usize - 10;
                 let Some(row) = self.rows.iter().find(|r| r.0 == "Codex" && r.6 == i) else {
+                    self.pending_login = None;
+                    self.notify(h, "账号已变化，请重新检测");
                     return;
                 };
                 let old = row.4.clone();
@@ -544,11 +608,13 @@ impl State {
                     let fails = self
                         .rows
                         .iter()
-                        .filter(|r| r.2.iter().all(Option::is_none))
+                        .filter(|r| r.0 != "QuotaLeaf" && r.2.iter().all(Option::is_none))
                         .count();
                     self.notify(
                         h,
-                        &if fails > 0 {
+                        &if self.rows.iter().all(|r| r.0 == "QuotaLeaf") {
+                            "检测完成".into()
+                        } else if fails > 0 {
                             format!("已刷新 · {fails} 项无数据")
                         } else {
                             "额度已更新".into()
@@ -560,6 +626,26 @@ impl State {
                     self.refresh(h);
                 }
                 self.checked = data::now();
+                if self.login_complete && !self.busy && self.job.is_none() {
+                    self.login_complete = false;
+                    if let Some(provider) = self.pending_login.take() {
+                        let found = self
+                            .rows
+                            .iter()
+                            .any(|r| r.0 == connect::PROVIDERS[provider]);
+                        if !found {
+                            self.notify(h, "登录已完成，暂未检测到账号，请重新检测")
+                        }
+                        if !self.modal {
+                            PostMessageW(
+                                h,
+                                OPEN_MENU,
+                                if found { 1 } else { 2 },
+                                if found { 2 } else { 3 },
+                            );
+                        }
+                    }
+                }
                 if self.shown {
                     self.place(h)
                 }
@@ -576,6 +662,16 @@ impl State {
                         Ok(m) | Err(m) => m,
                     };
                     self.notify(h, msg);
+                    if self.pending_login.is_some() {
+                        if outcome.is_ok() {
+                            self.login_complete = true;
+                        } else {
+                            self.pending_login = None;
+                            if !self.modal {
+                                PostMessageW(h, OPEN_MENU, 2, 3);
+                            }
+                        }
+                    }
                     if outcome.is_ok() || self.queued {
                         self.queued = false;
                         if self.busy {
@@ -618,7 +714,7 @@ impl State {
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     if m == OPEN_MENU {
-        panels::settings(h);
+        panels::settings(h, w, l);
         return 0;
     }
     if m == EDIT || m == PICK {
@@ -665,7 +761,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                     }
                 }
                 if let Some(p) = file {
+                    state.pending_login = Some(0);
+                    state.login_complete = false;
                     state.job(h, "正在导入…", move || local::import(w, &p))
+                } else if m == PICK {
+                    PostMessageW(h, OPEN_MENU, 2, 0);
                 }
             });
         }
@@ -744,13 +844,14 @@ fn main() {
         if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
             return;
         }
+        let first_run = !demo && !data::root().join("accounts.json").exists();
         let mut state = State {
             rows: if demo {
                 data::demo()
             } else {
                 vec![data::Row(
                     "QuotaLeaf".into(),
-                    "读取中".into(),
+                    "检测本机登录中…".into(),
                     [None, None],
                     ["5h", "7d"],
                     String::new(),
@@ -791,6 +892,8 @@ fn main() {
             modal: false,
             last_scan: Instant::now(),
             queued: false,
+            pending_login: None,
+            login_complete: false,
             prefs: prefs::Prefs::load(),
             alerts: prefs::Alerts::load(),
             ring_value: None,
@@ -811,6 +914,9 @@ fn main() {
             SetTimer(h, 5, 30000, None);
         }
         STATE.with(|s| *s.borrow_mut() = Some(state));
+        if first_run {
+            PostMessageW(h, OPEN_MENU, 1, 4);
+        }
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

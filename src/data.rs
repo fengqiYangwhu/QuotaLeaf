@@ -1,4 +1,4 @@
-use crate::local;
+use crate::{connect, local};
 use serde_json::Value as V;
 use std::{
     env, fs,
@@ -134,18 +134,8 @@ fn parse_ag(v: &V, label: &str, rows: &mut Vec<Row>) {
         rows.push(r)
     }
 }
-fn agy_cmd(index: usize) -> Option<Command> {
-    let default = home().join(".gemini/bin/agy.exe");
-    let path = if default.is_file() {
-        default
-    } else {
-        env::split_paths(&env::var_os("PATH")?)
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("agy.exe"))
-            .find(|p| p.is_file())?
-    };
-    let mut cmd = Command::new(path);
-    cmd.current_dir(root());
+pub fn agy_cmd(index: usize) -> Option<Command> {
+    let mut cmd = connect::client(1)?;
     if index > 1 {
         let dir = root().join(format!("agy{index}"));
         fs::create_dir_all(&dir).ok()?;
@@ -178,18 +168,16 @@ fn query_ag(index: usize) -> Option<V> {
     None
 }
 pub fn login_ag(index: usize) -> bool {
-    agy_cmd(index)
-        .and_then(|mut c| c.arg("login").creation_flags(0x10).status().ok())
-        .is_some_and(|s| s.success())
+    agy_cmd(index).is_some_and(|c| connect::sign_in(c, &["login"])) && connect::signed_ag(index)
 }
 fn cmd(i: usize) -> Option<Command> {
-    let path = env::split_paths(&env::var_os("PATH")?)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("codex.exe"))
-        .find(|p| p.is_file())?;
-    let dir = root().join(format!("codex{}", i));
+    let dir = if i == 0 {
+        local::live_home()
+    } else {
+        root().join(format!("codex{}", i))
+    };
     fs::create_dir_all(&dir).ok()?;
-    let mut c = Command::new(path);
+    let mut c = connect::client(0)?;
     c.current_dir(&dir)
         .env("CODEX_HOME", dir)
         .env_remove("OPENAI_API_KEY")
@@ -205,17 +193,27 @@ fn cmd(i: usize) -> Option<Command> {
     Some(c)
 }
 pub fn login(i: usize, id: &str) -> local::Outcome<()> {
+    let native = i == 0;
+    let i = if native {
+        (1..=20)
+            .find(|n| !local::slot(*n).exists())
+            .ok_or("最多添加 20 个账号")?
+    } else {
+        i
+    };
     let mut c = cmd(i).ok_or("未找到 codex.exe")?;
     let dir = root().join(format!("login-{}-{}", std::process::id(), now()));
     fs::create_dir(&dir).map_err(|_| "无法建立独立登录目录")?;
-    let success = c
-        .current_dir(&dir)
-        .env("CODEX_HOME", &dir)
-        .args(["login", "-c", "cli_auth_credentials_store=\"file\""])
-        .creation_flags(0x10)
-        .status()
-        .is_ok_and(|s| s.success());
-    let outcome = if success {
+    c.current_dir(&dir).env("CODEX_HOME", &dir);
+    let success = connect::sign_in(c, &["login", "-c", "cli_auth_credentials_store=\"file\""]);
+    let outcome = if success && native {
+        let source = dir.join("auth.json");
+        if id.is_empty() || local::key(&read(source.clone())) != id {
+            Err("账号不匹配，已保留原登录")
+        } else {
+            local::install(i, &source, "")
+        }
+    } else if success {
         local::install(i, &dir.join("auth.json"), id)
     } else {
         Err("登录未完成，原授权保留")
@@ -239,24 +237,39 @@ pub fn query(i: usize) -> Option<V> {
     let mut input = p.stdin.take()?;
     let output = p.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (signed_tx, signed_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut lines = BufReader::new(output).lines();
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.4.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.5.0"}}}"#,
             ),
             (
                 2,
-                r#"{"id":2,"method":"account/rateLimits/read","params":null}"#,
+                r#"{"id":2,"method":"account/read","params":{"refreshToken":false}}"#,
+            ),
+            (
+                3,
+                r#"{"id":3,"method":"account/rateLimits/read","params":null}"#,
             ),
         ] {
+            if id == 2 && i != 0 {
+                continue;
+            }
             writeln!(input, "{}", msg).ok()?;
             for l in lines.by_ref() {
                 let mut r: V = serde_json::from_str(&l.ok()?).ok()?;
                 if r["id"] == id {
-                    if id == 2 {
+                    if id == 3 {
                         return tx.send(r["result"]["rateLimits"].take()).ok();
+                    }
+                    if id == 2 {
+                        if r["result"]["account"]["type"] != "chatgpt" {
+                            return None;
+                        }
+                        signed_tx.send(()).ok()?;
+                        break;
                     }
                     writeln!(input, "{{\"method\":\"initialized\"}}").ok()?;
                     break;
@@ -265,7 +278,10 @@ pub fn query(i: usize) -> Option<V> {
         }
         None
     });
-    let result = rx.recv_timeout(Duration::from_secs(20)).ok();
+    let result = rx
+        .recv_timeout(Duration::from_secs(20))
+        .ok()
+        .or_else(|| signed_rx.try_recv().ok().map(|_| V::Null));
     for _ in 0..10 {
         if matches!(p.try_wait(), Ok(Some(_))) {
             return result;
@@ -276,7 +292,7 @@ pub fn query(i: usize) -> Option<V> {
     let _ = p.wait();
     result
 }
-fn extra(provider: &str, label: &str, v: &V) -> Row {
+pub fn extra(provider: &str, label: &str, v: &V) -> Row {
     let mut r = row(provider, label);
     match provider {
         "Claude Code" => {
@@ -347,9 +363,19 @@ pub fn ag_count(cfg: &V) -> usize {
     }
 }
 pub fn empty_row() -> Row {
-    row("QuotaLeaf", "设置中添加账号")
+    row("QuotaLeaf", "点击添加账号")
 }
 pub fn load() -> Vec<Row> {
+    discover(true)
+}
+fn should_link(
+    current: &str,
+    known: &std::collections::HashSet<String>,
+    removed: &[String],
+) -> bool {
+    !current.is_empty() && !known.contains(current) && !removed.iter().any(|id| id == current)
+}
+pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
     let prefs = crate::prefs::Prefs::load();
     let removed = prefs.removed.clone();
     let settings = read(config());
@@ -357,10 +383,16 @@ pub fn load() -> Vec<Row> {
         return vec![row("QuotaLeaf", "配置格式错误")];
     }
     let ag_count = ag_count(&settings);
+    let extra_settings = settings.clone();
+    let linked_prefs = prefs.clone();
+    let linked = thread::spawn(move || connect::detect_extras(&extra_settings, &linked_prefs));
     let ag = thread::spawn(move || {
         let mut rows = vec![];
         for i in 1..=ag_count {
             if removed.contains(&format!("agy:账号 {i:02}")) {
+                continue;
+            }
+            if !connect::signed_ag(i) {
                 continue;
             }
             let start = rows.len();
@@ -376,27 +408,51 @@ pub fn load() -> Vec<Row> {
         rows
     });
     let mut rows = Vec::new();
-    for i in 1..=settings["codex"].as_u64().unwrap_or(2).min(20) as usize {
+    let current = local::active();
+    let mut known = std::collections::HashSet::new();
+    for i in 1..=settings["codex"].as_u64().unwrap_or(0).min(20) as usize {
+        let (id, renewable) = local::info(i);
+        if id.is_empty() || !known.insert(id.clone()) {
+            continue;
+        }
         if prefs.removed.contains(&format!("codex-{i}")) {
             continue;
         }
         let label = format!("账号 {:02}", i);
-        let mut r = if root().join(format!("codex{}/auth.json", i)).is_file() {
-            codex(&query(i).unwrap_or_default(), &label)
-        } else {
-            row("Codex", &format!("{} · 右键登录", i))
-        };
-        if r.2.iter().all(Option::is_none) && r.1 == label {
+        let mut r = codex(&query(i).unwrap_or_default(), &label);
+        let mut fallback = false;
+        if r.2.iter().all(Option::is_none) && id == current && !renewable {
+            if let Some(limits) = query(0).filter(|_| local::active() == current) {
+                r = codex(&limits, &label);
+                fallback = true;
+            }
+        }
+        if r.2.iter().all(Option::is_none) {
             r.1.push_str(" · 查询失败")
         }
-        (r.4, r.5) = local::info(i);
+        r.4 = id;
+        r.5 = renewable;
         r.6 = i;
-        if r.2.iter().any(Option::is_some) {
+        if allow_mirror && !fallback && r.2.iter().any(Option::is_some) {
             local::mirror(i)
         }
         rows.push(r)
     }
+    if should_link(&current, &known, &prefs.removed) {
+        // Keep the active login in its native CLI home, never copy a refresh token.
+        if let Some(limits) = query(0) {
+            if local::active() == current {
+                let mut live = codex(&limits, "本机登录");
+                if live.2.iter().all(Option::is_none) {
+                    live.1.push_str(" · 暂无额度")
+                }
+                live.4 = current;
+                rows.insert(0, live);
+            }
+        }
+    }
     rows.extend(ag.join().unwrap_or_default());
+    rows.extend(linked.join().unwrap_or_default());
     for a in settings["accounts"]
         .as_array()
         .into_iter()
@@ -430,7 +486,7 @@ pub fn load() -> Vec<Row> {
         rows.push(r)
     }
     if rows.is_empty() {
-        rows.push(row("QuotaLeaf", "右键添加账号"))
+        rows.push(empty_row())
     }
     rows
 }
@@ -464,6 +520,19 @@ pub fn demo() -> Vec<Row> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn detect_only_new_codex_logins() {
+        let mut known = std::collections::HashSet::new();
+        assert!(!should_link("", &known, &[]));
+        assert!(should_link("Codex:a", &known, &[]));
+        known.insert("Codex:a".into());
+        assert!(!should_link("Codex:a", &known, &[]));
+        assert!(!should_link("Codex:b", &known, &["Codex:b".into()]));
+        assert!(should_link("Codex:c", &known, &["Codex:b".into()]));
+        let cfg: V = serde_json::from_str(include_str!("../accounts.example.json")).unwrap();
+        assert_eq!(cfg["codex"], 0);
+        assert_eq!(ag_count(&cfg), 1);
+    }
     #[test]
     fn codex_windows() {
         let r = codex(
