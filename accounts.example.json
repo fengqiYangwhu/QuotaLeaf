@@ -1,6 +1,7 @@
 {
   "codex": 2,
   "antigravity": true,
+  "agy_profiles": 1,
   "accounts": [
     {"provider":"Claude Code","label":"默认","enabled":false,"token_env":"QUOTALEAF_CLAUDE"},
     {"provider":"Gemini CLI","label":"默认","enabled":false,"token_env":"QUOTALEAF_GEMINI","project":""},

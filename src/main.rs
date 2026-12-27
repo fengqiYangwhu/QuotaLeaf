@@ -1,5 +1,26 @@
 #![windows_subsystem = "windows"]
 mod data;
+mod dialog;
+mod local;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Hit {
+    #[default]
+    None,
+    Pin,
+    Refresh,
+    Menu,
+    Next,
+    Alias(usize),
+    Switch(usize),
+}
+const EDIT: u32 = WM_APP + 4;
+const PICK: u32 = WM_APP + 5;
+const OPEN_MENU: u32 = WM_APP + 6;
+static JOB: Mutex<Option<local::Outcome<&'static str>>> = Mutex::new(None);
+
 mod http;
 mod paint;
 use std::{
@@ -36,6 +57,16 @@ struct State {
     restart: u32,
     demo: bool,
     shown: bool,
+    active: String,
+    model: String,
+    aliases: serde_json::Value,
+    hovered: Hit,
+    down: Hit,
+    job: Option<&'static str>,
+    notice: String,
+    modal: bool,
+    last_scan: Instant,
+    queued: bool,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 impl State {
@@ -43,9 +74,131 @@ impl State {
         self.rows.len().min(6)
     }
     fn height(&self) -> i32 {
-        92 + 65 * self.visible() as i32
+        104 + 65 * self.visible() as i32
+    }
+    fn scan(&mut self) {
+        if self.demo {
+            return;
+        }
+        self.active = local::active();
+        self.model = local::model();
+        self.last_scan = Instant::now();
+    }
+    fn hit(&self, x: i32, y: i32) -> Hit {
+        if y < 0 || x < 0 || x >= 394 || y >= self.height() {
+            return Hit::None;
+        }
+        if y < 62 {
+            return if x >= 318 { Hit::Pin } else { Hit::None };
+        }
+        if y >= self.height() - 42 {
+            return match x {
+                329.. => Hit::Menu,
+                269.. => Hit::Refresh,
+                _ if self.rows.len() > self.visible() => Hit::Next,
+                _ => Hit::None,
+            };
+        }
+        let idx = self.offset + ((y - 62) / 65) as usize;
+        let Some(r) = self.rows.get(idx) else {
+            return Hit::None;
+        };
+        if x < (if r.0 == "Codex" { 123 } else { 181 }) && !r.4.is_empty() {
+            return Hit::Alias(idx);
+        }
+        if (124..184).contains(&x)
+            && r.0 == "Codex"
+            && !self.active.is_empty()
+            && !r.4.is_empty()
+            && r.4 != self.active
+        {
+            return Hit::Switch(idx);
+        }
+        Hit::None
+    }
+    fn point(&self, l: isize) -> Hit {
+        self.hit(
+            (l as i16 as i32) * 96 / self.dpi,
+            ((l >> 16) as i16 as i32) * 96 / self.dpi,
+        )
+    }
+    unsafe fn notify(&mut self, h: HWND, text: &str) {
+        self.notice = text.to_string();
+        SetTimer(h, 4, 4500, None);
+        InvalidateRect(h, null(), 0);
+    }
+    unsafe fn job<F>(&mut self, h: HWND, title: &'static str, task: F)
+    where
+        F: FnOnce() -> local::Outcome<&'static str> + Send + 'static,
+    {
+        if self.job.is_some() {
+            self.notify(h, "正在处理，请稍候");
+            return;
+        }
+        if self.demo {
+            self.notify(h, "演示模式，不修改账号");
+            return;
+        }
+        self.job = Some(title);
+        self.notice.clear();
+        InvalidateRect(h, null(), 0);
+        let handle = h as usize;
+        thread::spawn(move || {
+            *JOB.lock().unwrap() = Some(task());
+            PostMessageW(handle as HWND, LOGGED, 0, 0);
+        });
+    }
+    unsafe fn click(&mut self, h: HWND, hit: Hit) {
+        match hit {
+            Hit::Pin => {
+                self.pinned = !self.pinned;
+                self.notify(
+                    h,
+                    if self.pinned {
+                        "面板已固定"
+                    } else {
+                        "已取消固定"
+                    },
+                );
+            }
+            Hit::Refresh => {
+                if self.demo {
+                    self.notify(h, "演示数据已刷新")
+                } else if self.busy {
+                    self.notify(h, "正在刷新，请稍候")
+                } else {
+                    self.notice.clear();
+                    self.refresh(h)
+                }
+            }
+            Hit::Next => self.scroll(h, false),
+            Hit::Menu => {
+                PostMessageW(h, OPEN_MENU, 0, 0);
+            }
+            Hit::Alias(i) => {
+                PostMessageW(h, EDIT, i, 0);
+            }
+            Hit::Switch(i) => {
+                let expected = self.active.clone();
+                let target = self.rows[i].4.clone();
+                if self.demo {
+                    self.active = target;
+                    self.notify(h, "演示模式 · 已模拟切换");
+                    return;
+                }
+                self.job(h, "正在验证并切换…", move || {
+                    local::switch(i + 1, &expected, &target)?;
+                    Ok("已切换 · 现有会话可能需重开")
+                })
+            }
+            _ => {}
+        }
     }
     unsafe fn refresh(&mut self, h: HWND) {
+        if self.job.is_some() {
+            self.queued = true;
+            return;
+        }
         if self.busy || self.demo {
             return;
         }
@@ -70,7 +223,7 @@ impl State {
         self.dpi = (xdpi as i32)
             .max(96)
             .min(((r.bottom - r.top - 16) * 96 / self.height()).max(72));
-        let w = 362 * self.dpi / 96;
+        let w = 394 * self.dpi / 96;
         let height = self.height() * self.dpi / 96;
         let x = (self.anchor.x - w / 2).min(r.right - w - 8).max(r.left + 8);
         let y = if self.anchor.y < r.top + height + 8 {
@@ -92,6 +245,9 @@ impl State {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if !self.shown {
+            self.scan()
+        }
         self.shown = true;
         self.leave = None;
         SetTimer(h, 2, 100, None);
@@ -99,6 +255,8 @@ impl State {
         InvalidateRect(h, null(), 0);
     }
     unsafe fn close(&mut self, h: HWND) {
+        self.hovered = Hit::None;
+        self.down = Hit::None;
         self.shown = false;
         self.pinned = false;
         KillTimer(h, 2);
@@ -112,11 +270,36 @@ impl State {
         };
         add(1, "立即刷新");
         add(2, "编辑账号设置");
+        add(6, "添加 Codex · 官方登录");
+        add(7, "导入或更新 auth.json…");
+        if data::root().join("original.dpapi").exists() {
+            add(8, "恢复切号前的原始登录");
+        }
+        for n in 1..=data::ag_count(&data::read(data::config())) {
+            add(100 + n, &format!("登录 Antigravity {n:02}"))
+        }
         add(5, "Windows 凭据管理器");
         add(3, "查看使用说明");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         for i in 1..=self.rows.iter().filter(|r| r.0 == "Codex").count().min(20) {
-            add(10 + i, &format!("登录 Codex {:02}", i));
+            let r = &self.rows[i - 1];
+            let label = self.aliases[&r.4]
+                .as_str()
+                .unwrap_or(&r.1)
+                .replace("&", "&&");
+            add(
+                10 + i,
+                &format!(
+                    "Codex {i:02} · {label} · {}",
+                    if r.5 {
+                        "可续期 · 重新授权"
+                    } else if r.4.is_empty() {
+                        "登录"
+                    } else {
+                        "临时授权 · 独立登录"
+                    }
+                ),
+            );
         }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(4, "退出 QuotaLeaf");
@@ -126,8 +309,41 @@ impl State {
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
         DestroyMenu(m);
         PostMessageW(h, WM_NULL, 0, 0);
+        if self.demo && id > 1 && id != 4 {
+            self.notify(h, "演示模式，不修改配置");
+            return;
+        }
         match id {
-            1 => self.refresh(h),
+            1 => self.click(h, Hit::Refresh),
+            7 => {
+                let slot = (1..=20).find(|i| !local::slot(*i).exists()).unwrap_or(21);
+                PostMessageW(h, PICK, slot, 0);
+            }
+            6 => {
+                let slot = (1..=20).find(|i| !local::slot(*i).exists());
+                if let Some(i) = slot {
+                    self.job(h, "等待浏览器授权…", move || {
+                        data::login(i, "")?;
+                        Ok("账号已添加")
+                    })
+                } else {
+                    self.notify(h, "最多添加 20 个账号")
+                }
+            }
+            8 => {
+                let expected = self.active.clone();
+                self.job(h, "正在恢复…", move || {
+                    local::restore(&expected)?;
+                    Ok("已恢复原登录")
+                })
+            }
+            101..=110 => self.job(h, "等待 Antigravity 登录…", move || {
+                if data::login_ag(id as usize - 100) {
+                    Ok("登录完成")
+                } else {
+                    Err("登录失败，请检查 agy")
+                }
+            }),
             2 => {
                 let _ = std::process::Command::new("notepad.exe")
                     .arg(data::config())
@@ -152,10 +368,11 @@ impl State {
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
             11..=30 => {
-                let handle = h as usize;
-                thread::spawn(move || {
-                    let ok = data::login(id as usize - 10);
-                    PostMessageW(handle as HWND, LOGGED, ok as usize, 0);
+                let i = id as usize - 10;
+                let old = self.rows[i - 1].4.clone();
+                self.job(h, "等待浏览器授权…", move || {
+                    data::login(i, &old)?;
+                    Ok("独立授权已更新")
                 });
             }
             _ => {}
@@ -163,6 +380,55 @@ impl State {
     }
     unsafe fn dispatch(&mut self, h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
         match msg {
+            OPEN_MENU => self.menu(h),
+            WM_TIMER if w == 4 => {
+                self.notice.clear();
+                KillTimer(h, 4);
+                InvalidateRect(h, null(), 0);
+            }
+            WM_TIMER if w == 2 && self.modal => {}
+            WM_MOUSEMOVE => {
+                let hit = self.point(l);
+                if hit != self.hovered {
+                    self.hovered = hit;
+                    InvalidateRect(h, null(), 0);
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                if hit != Hit::None {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                }
+            }
+            0x02a3 => {
+                self.hovered = Hit::None;
+                InvalidateRect(h, null(), 0);
+            }
+            WM_SETCURSOR if self.hovered != Hit::None => {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                return Some(1);
+            }
+            WM_LBUTTONDOWN => {
+                self.down = self.point(l);
+                if self.down != Hit::None {
+                    SetCapture(h);
+                    InvalidateRect(h, null(), 0);
+                }
+            }
+            WM_CAPTURECHANGED => {
+                self.down = Hit::None;
+                InvalidateRect(h, null(), 0);
+            }
+            WM_CANCELMODE => {
+                self.down = Hit::None;
+                ReleaseCapture();
+                InvalidateRect(h, null(), 0);
+            }
+
             TRAY => match l as u32 {
                 WM_MOUSEMOVE if !self.shown => {
                     let mut id: NOTIFYICONIDENTIFIER = zeroed();
@@ -191,7 +457,17 @@ impl State {
                 _ => {}
             },
             WM_TIMER if w == 1 => self.refresh(h),
-            WM_TIMER if w == 2 && !self.pinned => {
+            WM_TIMER if w == 2 => {
+                if self.last_scan.elapsed().as_secs() >= 5 && !self.demo {
+                    let prev = (self.active.clone(), self.model.clone());
+                    self.scan();
+                    if prev.0 != self.active || prev.1 != self.model {
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                if self.pinned || self.down != Hit::None {
+                    return Some(0);
+                }
                 let mut pt = zeroed();
                 GetCursorPos(&mut pt);
                 let mut r = zeroed();
@@ -213,20 +489,11 @@ impl State {
                 InvalidateRect(h, null(), 0);
             }
             WM_LBUTTONUP => {
-                let x = (l as i16 as i32) * 96 / self.dpi;
-                let y = ((l >> 16) as i16 as i32) * 96 / self.dpi;
-                if y < 48 && x > 260 {
-                    self.pinned = !self.pinned;
-                    InvalidateRect(h, null(), 0);
-                }
-                if y > self.height() - 42 {
-                    if x >= 300 {
-                        self.menu(h)
-                    } else if x > 235 {
-                        self.refresh(h)
-                    } else {
-                        self.scroll(h, false)
-                    }
+                let pressed = std::mem::take(&mut self.down);
+                ReleaseCapture();
+                InvalidateRect(h, null(), 0);
+                if pressed == self.point(l) {
+                    self.click(h, pressed)
                 }
             }
             WM_MOUSEWHEEL => self.scroll(h, (w >> 16) as i16 > 0),
@@ -235,27 +502,60 @@ impl State {
                 if let Some(rows) = RESULT.lock().unwrap().take() {
                     self.rows = rows;
                 }
-                self.offset = 0;
+                self.offset = self.offset.min(self.rows.len() - self.visible());
+                self.down = Hit::None;
+                self.hovered = Hit::None;
                 self.busy = false;
+                self.scan();
+                if self.notice.is_empty() {
+                    let fails = self
+                        .rows
+                        .iter()
+                        .filter(|r| r.2.iter().all(Option::is_none))
+                        .count();
+                    self.notify(
+                        h,
+                        &if fails > 0 {
+                            format!("已刷新 · {fails} 项无数据")
+                        } else {
+                            "额度已更新".into()
+                        },
+                    );
+                }
+                if self.queued {
+                    self.queued = false;
+                    self.refresh(h);
+                }
                 self.checked = data::now();
                 if self.shown {
                     self.place(h)
                 }
             }
             LOGGED => {
-                if w == 0 {
-                    MessageBoxW(
-                        h,
-                        wide("请确认 codex.exe 在 PATH 中且已完成官方登录。").as_ptr(),
-                        wide("登录未完成").as_ptr(),
-                        MB_OK,
-                    );
+                self.job = None;
+                self.scan();
+                if let Some(outcome) = JOB.lock().unwrap().take() {
+                    let msg = match outcome {
+                        Ok(m) | Err(m) => m,
+                    };
+                    self.notify(h, msg);
+                    if outcome.is_ok() || self.queued {
+                        self.queued = false;
+                        if self.busy {
+                            self.queued = true
+                        } else {
+                            self.refresh(h)
+                        }
+                    }
                 }
-                self.refresh(h)
             }
             WM_PAINT => paint::draw(h, self),
             WM_ERASEBKGND => return Some(1),
             WM_CLOSE => {
+                if self.job.is_some() {
+                    self.notify(h, "请等待账号操作结束后退出");
+                    return Some(0);
+                }
                 Shell_NotifyIconW(NIM_DELETE, &self.tray);
                 DestroyIcon(self.tray.hIcon);
                 PostQuitMessage(0);
@@ -280,6 +580,65 @@ impl State {
     }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == EDIT || m == PICK {
+        let entry = STATE.with(|s| {
+            let mut borrow = s.try_borrow_mut().ok()?;
+            let state = borrow.as_mut()?;
+            if state.modal || state.job.is_some() {
+                return None;
+            }
+            let item = if m == EDIT {
+                let r = state.rows.get(w)?;
+                (
+                    r.0.clone(),
+                    r.4.clone(),
+                    state.aliases[&r.4].as_str().unwrap_or("").to_owned(),
+                )
+            } else {
+                Default::default()
+            };
+            state.modal = true;
+            Some(item)
+        });
+        if let Some((provider, id, initial)) = entry {
+            let name = if m == EDIT {
+                dialog::alias(h, &provider, &initial)
+            } else {
+                None
+            };
+            let file = if m == PICK { dialog::choose(h) } else { None };
+            STATE.with(|s| {
+                let mut b = s.borrow_mut();
+                let state = b.as_mut().unwrap();
+                state.modal = false;
+                state.leave = None;
+                if let Some(n) = name {
+                    if state.demo {
+                        state.aliases[&id] = serde_json::Value::String(n);
+                        state.notify(h, "演示别名已更新")
+                    } else if let Err(e) = local::rename(&id, &n) {
+                        state.notify(h, e)
+                    } else {
+                        state.aliases = local::aliases();
+                        state.notify(h, "别名已保存")
+                    }
+                }
+                if let Some(p) = file {
+                    state.job(h, "正在导入…", move || local::import(w, &p))
+                }
+            });
+        }
+        return 0;
+    }
+    if (m == DONE || m == LOGGED) && STATE.with(|s| s.try_borrow_mut().is_err()) {
+        SetTimer(h, if m == DONE { 11 } else { 12 }, 200, None);
+        return 0;
+    }
+    if m == WM_TIMER && (w == 11 || w == 12) {
+        KillTimer(h, w);
+        PostMessageW(h, if w == 11 { DONE } else { LOGGED }, 0, 0);
+        return 0;
+    }
     STATE
         .with(|s| s.try_borrow_mut().ok()?.as_mut()?.dispatch(h, m, w, l))
         .unwrap_or_else(|| DefWindowProcW(h, m, w, l))
@@ -353,6 +712,8 @@ fn main() {
                     "读取中".into(),
                     [None, None],
                     ["5h", "7d"],
+                    String::new(),
+                    false,
                 )]
             },
             dpi: 96,
@@ -366,6 +727,28 @@ fn main() {
             restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             demo,
             shown: false,
+            active: if demo {
+                "demo:Codex:账号 01".into()
+            } else {
+                local::active()
+            },
+            model: if demo {
+                "最近会话 · gpt-6.3-astra".into()
+            } else {
+                local::model()
+            },
+            aliases: if demo {
+                serde_json::json!({"demo:Codex:账号 01":"工作","demo:Codex:账号 02":"备用"})
+            } else {
+                local::aliases()
+            },
+            hovered: Hit::None,
+            down: Hit::None,
+            job: None,
+            notice: String::new(),
+            modal: false,
+            last_scan: Instant::now(),
+            queued: false,
         };
         if demo {
             state.anchor = POINT {

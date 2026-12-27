@@ -127,23 +127,49 @@ pub unsafe fn draw(h: HWND, s: &State) {
             RECT {
                 left: px(18),
                 top: px(y),
-                right: px(344),
+                right: px(377),
                 bottom: px(y) + 1,
             },
             line,
         )
     };
-    text(18, 25, 140, 19, true, fg, "QuotaLeaf");
+    let pill = |hit: Hit, x: i32, y: i32, w: i32, base: u32, default: f64| {
+        let opacity = if hit != Hit::None && s.down == hit {
+            0.28
+        } else if hit != Hit::None && s.hovered == hit {
+            0.16
+        } else {
+            default
+        };
+        if opacity > 0. {
+            let brush = CreateSolidBrush(rgb(mix(bg, base, opacity)));
+            let region =
+                CreateRoundRectRgn(px(x), px(y - 14), px(x + w), px(y + 14), px(16), px(16));
+            FillRgn(dc, region, brush);
+            DeleteObject(region);
+            DeleteObject(brush);
+        }
+    };
+    text(18, 20, 155, 18, true, fg, "QuotaLeaf");
+    text(18, 43, 168, 11, false, dim, &s.model);
     let common = s.rows.iter().all(|r| r.3 == ["5h", "7d"]);
     if common {
-        text(153, 26, 95, 12, false, dim, "5 小时");
-        text(254, 26, 45, 12, false, dim, "7 天");
+        text(191, 32, 95, 12, false, dim, "5 小时");
+        text(287, 32, 45, 12, false, dim, "7 天");
     } else {
-        text(150, 26, 110, 12, false, dim, "剩余 / 重置");
+        text(191, 32, 110, 12, false, dim, "剩余 / 重置");
     }
+    pill(
+        Hit::Pin,
+        328,
+        32,
+        57,
+        blue,
+        if s.pinned { 0.09 } else { 0. },
+    );
     text(
-        306,
-        26,
+        if s.pinned { 338 } else { 344 },
+        32,
         54,
         12,
         true,
@@ -152,10 +178,92 @@ pub unsafe fn draw(h: HWND, s: &State) {
     );
     let t = data::now();
     for (i, r) in s.rows.iter().skip(s.offset).take(s.visible()).enumerate() {
-        let y = 50 + i as i32 * 65;
+        let y = 62 + i as i32 * 65;
         divider(y);
-        text(18, y + 23, 123, 15, true, fg, &r.0);
-        text(18, y + 44, 131, 12, false, dim, &r.1);
+        let index = i + s.offset;
+        let hit = Hit::Alias(index);
+        let editable = !r.4.is_empty();
+        let codex = r.0 == "Codex";
+        let alias = s.aliases[&r.4].as_str().filter(|n| !n.is_empty());
+        if editable && s.hovered == hit {
+            pill(hit, 9, y + 32, 112, blue, 0.)
+        }
+        let label = if let Some(a) = alias {
+            if r.0 == "Antigravity" {
+                format!("{a} · {}", r.1.split_once(" · ").map(|t| t.1).unwrap_or(""))
+            } else {
+                a.to_owned()
+            }
+        } else {
+            r.1.clone()
+        };
+        text(18, y + 21, if codex { 99 } else { 158 }, 15, true, fg, &r.0);
+        text(
+            18,
+            y + 44,
+            if codex { 104 } else { 166 },
+            12,
+            false,
+            if editable && s.hovered == hit {
+                blue
+            } else {
+                dim
+            },
+            &label,
+        );
+        if editable {
+            text(
+                if codex { 75 } else { 122 },
+                y + 21,
+                26,
+                13,
+                false,
+                if s.hovered == hit { blue } else { dim },
+                "✎",
+            );
+        }
+        if codex && editable {
+            let current = r.4 == s.active;
+            let unknown = s.active.is_empty();
+            let c = if current {
+                if night {
+                    0x4ae8bc
+                } else {
+                    0x008566
+                }
+            } else if unknown {
+                dim
+            } else {
+                blue
+            };
+            pill(
+                if current || unknown {
+                    Hit::None
+                } else {
+                    Hit::Switch(index)
+                },
+                125,
+                y + 32,
+                51,
+                c,
+                0.09,
+            );
+            text(
+                138,
+                y + 32,
+                42,
+                12,
+                true,
+                c,
+                if current {
+                    "当前"
+                } else if unknown {
+                    "未知"
+                } else {
+                    "切换"
+                },
+            );
+        }
         let tone = match r.0.as_str() {
             "Antigravity" => blue,
             "Claude Code" => {
@@ -181,7 +289,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
             }
         };
         for j in 0..2 {
-            let x = 153 + j as i32 * 101;
+            let x = 191 + j as i32 * 96;
             let (mut val, mut tm, mut frac) = ("—".into(), "—".into(), 0.);
             if let Some(data::Meter(p, reset)) = r.2[j].as_ref() {
                 let dt = *reset - t;
@@ -222,7 +330,15 @@ pub unsafe fn draw(h: HWND, s: &State) {
     }
     let footer = s.height() - 42;
     divider(footer);
-    let info = if s.busy {
+    let info = if let Some(m) = s.job {
+        m.into()
+    } else if !s.notice.is_empty() {
+        s.notice.clone()
+    } else if matches!(s.hovered, Hit::Alias(_)) {
+        "点击名称设置别名".into()
+    } else if matches!(s.hovered, Hit::Switch(_)) {
+        "切换本机 Codex 登录".into()
+    } else if s.busy {
         "刷新中…".into()
     } else if s.rows.len() > s.visible() {
         format!(
@@ -242,9 +358,38 @@ pub unsafe fn draw(h: HWND, s: &State) {
             )
         }
     };
-    text(18, footer + 21, 210, 12, false, dim, &info);
-    text(253, footer + 21, 40, 13, false, blue, "刷新");
-    text(308, footer + 21, 48, 13, false, blue, "设置");
+    text(
+        18,
+        footer + 21,
+        248,
+        12,
+        false,
+        if s.job.is_some() || !s.notice.is_empty() {
+            blue
+        } else {
+            dim
+        },
+        &info,
+    );
+    pill(
+        Hit::Refresh,
+        271,
+        footer + 21,
+        55,
+        blue,
+        if s.busy { 0.09 } else { 0. },
+    );
+    pill(Hit::Menu, 330, footer + 21, 54, blue, 0.);
+    text(
+        if s.busy { 278 } else { 285 },
+        footer + 21,
+        48,
+        13,
+        false,
+        blue,
+        if s.busy { "刷新中" } else { "刷新" },
+    );
+    text(344, footer + 21, 44, 13, false, blue, "设置");
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, last);
     DeleteObject(bmp);

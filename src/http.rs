@@ -62,7 +62,7 @@ pub fn fetch(name: &str, a: &Value) -> Option<Value> {
     };
     unsafe {
         let session = handle(WinHttpOpen(
-            wide("QuotaLeaf/0.2").as_ptr(),
+            wide("QuotaLeaf/0.3").as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),

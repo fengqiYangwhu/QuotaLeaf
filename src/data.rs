@@ -1,3 +1,4 @@
+use crate::local;
 use serde_json::Value as V;
 use std::{
     env, fs,
@@ -16,6 +17,8 @@ pub struct Row(
     pub String,
     pub [Option<Meter>; 2],
     pub [&'static str; 2],
+    pub String, // Stable local alias key.
+    pub bool,   // Has renewable Codex authorization.
 );
 pub fn now() -> i64 {
     SystemTime::now()
@@ -26,10 +29,10 @@ pub fn now() -> i64 {
 pub fn root() -> PathBuf {
     PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("QuotaLeaf")
 }
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     PathBuf::from(env::var_os("USERPROFILE").unwrap())
 }
-fn read(p: PathBuf) -> V {
+pub fn read(p: PathBuf) -> V {
     fs::read(p)
         .ok()
         .and_then(|v| {
@@ -61,7 +64,14 @@ fn used(v: &V, u: &str, t: &str) -> Option<Meter> {
     meter(100. - v[u].as_f64()?, &v[t])
 }
 fn row(name: &str, label: &str) -> Row {
-    Row(name.into(), label.into(), [None, None], ["5h", "7d"])
+    Row(
+        name.into(),
+        label.into(),
+        [None, None],
+        ["5h", "7d"],
+        String::new(),
+        false,
+    )
 }
 fn codex(v: &V, label: &str) -> Row {
     let mut r = row("Codex", label);
@@ -76,43 +86,99 @@ fn codex(v: &V, label: &str) -> Row {
     }
     r
 }
-fn agy(v: &V, rows: &mut Vec<Row>) {
-    let a = &v["accounts"];
-    let accounts: Vec<&V> = if let Some(m) = a.as_object() {
-        m.values().collect()
-    } else {
-        a.as_array().map(|a| a.iter().collect()).unwrap_or_default()
-    };
-    for (i, account) in accounts.iter().enumerate() {
-        let q = &account["last_quota"];
-        let age = now() - stamp(&q["queriedAt"]);
-        let tag = if stamp(&q["queriedAt"]) == 0 {
-            "缓存".into()
-        } else if age >= 3600 {
-            format!("{}h 前", age / 3600)
-        } else {
-            format!("{}m 前", age.max(0) / 60)
-        };
-        for (prefix, name) in [("agy_gemini_", "Gemini"), ("agy_third_party_", "三方")] {
-            let mut r = row("Antigravity", &format!("{} · {} · {}", i + 1, name, tag));
-            if q["success"] == true {
-                for tier in q["tiers"].as_array().into_iter().flatten() {
-                    let slot = match tier["name"].as_str().and_then(|s| s.strip_prefix(prefix)) {
-                        Some("five_hour") => 0,
-                        Some("weekly") => 1,
-                        _ => continue,
-                    };
-                    if name == "三方" && stamp(&tier["resetsAt"]) == 0 {
-                        continue;
-                    }
-                    r.2[slot] = used(tier, "utilization", "resetsAt");
+fn parse_ag(v: &V, label: &str, rows: &mut Vec<Row>) {
+    let groups = &v["command"]["data"]["groups"];
+    let start = rows.len();
+    for group in groups.as_array().into_iter().flatten() {
+        let mut r = row("Antigravity", label);
+        r.4 = format!("agy:{label}");
+        for b in group["buckets"].as_array().into_iter().flatten() {
+            if b["disabled"] == true {
+                continue;
+            }
+            let id = b["id"].as_str().unwrap_or("");
+            let idx = match b["window"].as_str() {
+                Some("5h") => 0,
+                Some("weekly") => 1,
+                _ => continue,
+            };
+            let time = &b["reset_time"];
+            if id.starts_with("3p-") && stamp(time) == 0 {
+                continue;
+            }
+            let Some(f) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            r.1 = format!(
+                "{} · {}",
+                label,
+                if id.starts_with("3p-") {
+                    "三方"
+                } else if id.contains("argon") {
+                    "Argon"
+                } else {
+                    "Gemini"
                 }
-            }
-            if name == "Gemini" || r.2.iter().any(Option::is_some) {
-                rows.push(r)
-            }
+            );
+            r.2[idx] = meter(f * 100., time);
+        }
+        if r.2.iter().any(Option::is_some) {
+            rows.push(r)
         }
     }
+    if rows.len() == start {
+        let mut r = row("Antigravity", &format!("{label} · 查询失败"));
+        r.4 = format!("agy:{label}");
+        rows.push(r)
+    }
+}
+fn agy_cmd(index: usize) -> Option<Command> {
+    let default = home().join(".gemini/bin/agy.exe");
+    let path = if default.is_file() {
+        default
+    } else {
+        env::split_paths(&env::var_os("PATH")?)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("agy.exe"))
+            .find(|p| p.is_file())?
+    };
+    let mut cmd = Command::new(path);
+    cmd.current_dir(root());
+    if index > 1 {
+        let dir = root().join(format!("agy{index}"));
+        fs::create_dir_all(&dir).ok()?;
+        cmd.env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("APPDATA", dir.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", dir.join("AppData/Local"));
+    }
+    Some(cmd)
+}
+fn query_ag(index: usize) -> Option<V> {
+    let mut p = agy_cmd(index)?
+        .args(["usage", "--json"])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = p.stdout.take()?;
+    let read = thread::spawn(move || serde_json::from_reader::<_, V>(output).ok());
+    for _ in 0..300 {
+        if p.try_wait().ok()?.is_some() {
+            return read.join().ok().flatten();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = p.kill();
+    let _ = p.wait();
+    None
+}
+pub fn login_ag(index: usize) -> bool {
+    agy_cmd(index)
+        .and_then(|mut c| c.arg("login").creation_flags(0x10).status().ok())
+        .is_some_and(|s| s.success())
 }
 fn cmd(i: usize) -> Option<Command> {
     let path = env::split_paths(&env::var_os("PATH")?)
@@ -136,12 +202,30 @@ fn cmd(i: usize) -> Option<Command> {
     }
     Some(c)
 }
-pub fn login(i: usize) -> bool {
-    cmd(i)
-        .and_then(|mut c| c.arg("login").creation_flags(0x10).status().ok())
-        .is_some_and(|s| s.success())
+pub fn login(i: usize, id: &str) -> local::Outcome<()> {
+    let mut c = cmd(i).ok_or("未找到 codex.exe")?;
+    let dir = root().join(format!("login-{}-{}", std::process::id(), now()));
+    fs::create_dir(&dir).map_err(|_| "无法建立独立登录目录")?;
+    let success = c
+        .current_dir(&dir)
+        .env("CODEX_HOME", &dir)
+        .args(["login", "-c", "cli_auth_credentials_store=\"file\""])
+        .creation_flags(0x10)
+        .status()
+        .is_ok_and(|s| s.success());
+    let outcome = if success {
+        local::install(i, &dir.join("auth.json"), id)
+    } else {
+        Err("登录未完成，原授权保留")
+    };
+    let _ = fs::remove_file(dir.join("auth.json"));
+    let _ = fs::remove_dir(&dir);
+    outcome
 }
-fn query(i: usize) -> Option<V> {
+// Avoid racing official CLI refreshes against a switch or a renewed login.
+pub static PROFILE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn query(i: usize) -> Option<V> {
+    let _guard = PROFILE_IO.lock().ok()?;
     let mut p = cmd(i)?
         .arg("app-server")
         .creation_flags(0x08000000)
@@ -158,7 +242,7 @@ fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.2.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.3.0"}}}"#,
             ),
             (
                 2,
@@ -253,11 +337,30 @@ pub fn config() -> PathBuf {
     }
     p
 }
+pub fn ag_count(cfg: &V) -> usize {
+    if cfg["antigravity"] == false {
+        0
+    } else {
+        cfg["agy_profiles"].as_u64().unwrap_or(1).min(10) as usize
+    }
+}
 pub fn load() -> Vec<Row> {
     let settings = read(config());
     if !settings.is_object() {
         return vec![row("QuotaLeaf", "配置格式错误")];
     }
+    let ag_count = ag_count(&settings);
+    let ag = thread::spawn(move || {
+        let mut rows = vec![];
+        for i in 1..=ag_count {
+            parse_ag(
+                &query_ag(i).unwrap_or_default(),
+                &format!("账号 {i:02}"),
+                &mut rows,
+            );
+        }
+        rows
+    });
     let mut rows = Vec::new();
     for i in 1..=settings["codex"].as_u64().unwrap_or(2).min(20) as usize {
         let label = format!("账号 {:02}", i);
@@ -269,14 +372,13 @@ pub fn load() -> Vec<Row> {
         if r.2.iter().all(Option::is_none) && r.1 == label {
             r.1.push_str(" · 查询失败")
         }
+        (r.4, r.5) = local::info(i);
+        if r.2.iter().any(Option::is_some) {
+            local::mirror(i)
+        }
         rows.push(r)
     }
-    if settings["antigravity"] != false {
-        agy(
-            &read(home().join(".cc-switch/agy_accounts.json")),
-            &mut rows,
-        )
-    }
+    rows.extend(ag.join().unwrap_or_default());
     for a in settings["accounts"]
         .as_array()
         .into_iter()
@@ -292,6 +394,14 @@ pub fn load() -> Vec<Row> {
             crate::http::fetch(name, a).unwrap_or_default()
         };
         let mut r = extra(name, label, &v);
+        r.4 = format!(
+            "{}:{}",
+            name,
+            a["snapshot"]
+                .as_str()
+                .or_else(|| a["token_env"].as_str())
+                .unwrap_or(label)
+        );
         if r.2.iter().all(Option::is_none) {
             r.1.push_str(" · 无数据")
         }
@@ -306,7 +416,7 @@ pub fn demo() -> Vec<Row> {
     [
         ("Codex", "账号 01", 82., 55.),
         ("Codex", "账号 02", 12., 88.),
-        ("Antigravity", "1 · Gemini · 3m 前", 95., 30.),
+        ("Antigravity", "账号 01 · Gemini", 95., 30.),
         ("Claude Code", "工作", 69., 42.),
     ]
     .into_iter()
@@ -319,6 +429,8 @@ pub fn demo() -> Vec<Row> {
                 Some(Meter(b, now() + if b == 88. { 421201 } else { 286201 })),
             ],
             ["5h", "7d"],
+            format!("demo:{n}:{l}"),
+            a != 12.,
         )
     })
     .collect()
@@ -339,12 +451,12 @@ mod tests {
     }
     #[test]
     fn agy_multiple() {
-        let q = json!({"last_quota":{"success":true,"tiers":[{"name":"agy_gemini_five_hour","utilization":4.5,"resetsAt":"2026-12-27T05:43:23Z"}]}});
+        let sample = json!({"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.25}]}]}}});
         let mut rows = vec![];
-        agy(&json!({"accounts":{"a":q,"b":q}}), &mut rows);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].2[0].as_ref().unwrap().0, 95.5);
-        assert!(rows[0].2[1].is_none());
+        parse_ag(&sample, "A", &mut rows);
+        parse_ag(&sample, "B", &mut rows);
+        assert_eq!(rows[1].2[0].as_ref().unwrap().0, 25.);
+        assert_ne!(rows[0].4, rows[1].4);
     }
     #[test]
     fn optional_providers() {
