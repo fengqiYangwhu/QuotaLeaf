@@ -1,27 +1,41 @@
 # QuotaLeaf
 
-一个 356 × 264 的 Windows 额度小窗。两份独立 Codex 登录和一份 CC Switch Antigravity Gemini 缓存，分别显示 5 小时、7 天剩余百分比与重置倒计时。
+Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
-![示例数据，非真实账户](preview.png)
+[下载 v0.2.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.2.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
 
-[下载 Windows x64 版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/latest) · Windows 10 / 11，.NET Framework 4.8。未签名，亦可自行构建。
+<img src="tray-v02.png" width="362" alt="浅色托盘弹窗，使用合成示例数据">
+
+圆环和数字表示**剩余比例**，下方是距离重置的时间。红色表示剩余不足 15%。横线表示没有可用数据。过期的读数显示「待刷新」，不会直接假设额度恢复到 100%。跟随 Windows 应用深浅色。
 
 ## 开始使用
 
-1. 确认终端能运行官方 codex.exe，且支持 app-server。若系统只有 codex.cmd，请将官方 codex.exe 所在目录加入 PATH。
-2. 打开 QuotaLeaf.exe，右键分别选择「登录 Codex 01」和「登录 Codex 02」，在官方页面选不同账号。两次登录请依次完成，程序不检查是否重复。账号顺序与 CC Switch 切换顺序无关。
-3. 在 CC Switch 里刷新 Antigravity 的额度。组件只显示首个账号 Gemini 额度池，左侧时间表示缓存生成时间。CC Switch 不更新时这里也不会得到新值。
-4. 拖动移动，右上角刷新，右键切换置顶或退出。每分钟重绘倒计时，每 5 分钟依次刷新。到期的旧数值隐藏，未知时间显示横线。
+1. 退出旧版，运行未签名的单文件 EXE。若 Windows 将图标收进「显示隐藏的图标」，可把双色圆环拖到时钟旁。悬停展开，移入面板可继续查看，移开约半秒收起。单击托盘图标固定，再单击关闭。超过六行时滚轮翻页，也能点击左下角翻页。
+2. **Codex** 需要官方 codex.exe 在 PATH 中，支持 app-server。右键图标依次登录 01、02，在官方页面选择不同账号。登录目录沿用 v0.1 的 %LOCALAPPDATA%\QuotaLeaf\codex1、codex2，和 CC Switch 的切号状态独立。程序不检查重复登录。若首次使用，请先确认命令行能运行 where.exe codex.exe。
+3. **Antigravity** 在 CC Switch 刷新各账号后读取本地缓存。每号显示 Gemini，有有效重置时间时另列第三方模型池。按缓存顺序编号，顺序可能变化。标签显示缓存年龄。组件刷新不会强制 CC Switch 请求新数据。
+4. 右键「编辑账号设置」打开 %LOCALAPPDATA%\QuotaLeaf\accounts.json。手动保存后在托盘菜单刷新。codex 为账号数量（0–20），antigravity 控制本地缓存读取。每五分钟自动刷新。未启用的可选服务不请求网络。
 
-## 数据与资源
+## 额外账号（实验性）
 
-- 两个 CODEX_HOME 位于 %LOCALAPPDATA%\QuotaLeaf\codex1 和 codex2。登录凭据由官方 CLI 管理，切勿分享这些目录。组件调用临时 codex app-server 的 account/rateLimits/read，查询后退出，不访问 CC Switch 的 Codex 凭据。退出组件不会注销账号。
-- 读取 %USERPROFILE%\.cc-switch\agy_accounts.json 时整个文件进入进程内存，仅读取 last_quota 展示，不复制文件、不上传。CC Switch 文件格式变化可能导致缓存不可读。
-- 程序只保存窗口位置。无 WebView、遥测或自启动。登录和刷新时官方 CLI 会连接服务，产生额外的瞬时资源开销。
-- 开发机一次 15 秒示例窗口测试约 35.6 MiB 工作集、63 ms CPU 时间。此短测不包含真实账号联网刷新，不能代表长期或峰值。已验证真实缓存解析、模拟 Codex 额度和未登录接口响应，尚未验证双账号在线刷新。
+默认配置见 [accounts.example.json](accounts.example.json)。按需将对应行 enabled 改为 true。复制一行并更改 label、在 token_env 名称末尾追加 _2 等后缀即可区分多个账号。最多启用 40 个额外条目。
 
-## 构建
+优先用右键菜单打开 Windows 凭据管理器，在 Windows 凭据中添加普通凭据。地址填下表对应名称，用户名可填本地别名，密码字段放你有权使用的对应服务凭据。也可在启动进程前提供同名环境变量。**不要把令牌写进 JSON、聊天或 GitHub**。不愿交给第三方程序读取凭据时，使用下面的离线模式。
 
-在 Windows 下运行 build.cmd，输出 bin\QuotaLeaf.exe。运行 bin\QuotaLeaf.exe --check 可生成合成数据预览并执行约 15 秒检查，结果在 bin\check.txt。请在项目根目录运行。此检查会读取本机缓存是否可用，预览不含用户数据。
+| provider | 凭据名称 | 所需数据 | 展示 |
+|---|---|---|---|
+| Claude Code | QUOTALEAF_CLAUDE | 有 usage 权限的 OAuth access token | 5 小时、7 天 |
+| Gemini CLI | QUOTALEAF_GEMINI | Google OAuth access token，另填 project 项目 ID | Pro、Flash 各取返回的最低剩余比例 |
+| Copilot | QUOTALEAF_COPILOT | 有权调用 Copilot 用量接口的 GitHub OAuth token | 高级请求、聊天 |
+| Cursor | QUOTALEAF_CURSOR | WorkosCursorSessionToken 的值 | 套餐、Auto |
 
-设计参考 [Margin](https://github.com/Abulkosim/margin) 的多账户紧凑视图、[usage](https://github.com/aqua5230/usage) 的额度窗口划分和 [CC Switch](https://github.com/farion1231/cc-switch) 的本地数据结构。独立 C# 实现，不附带上述软件。
+四个适配器使用固定 HTTPS 域名，禁用重定向，不读取浏览器 Cookie 库，不自动续期。部分接口未公开或仅适用于特定方案，令牌过期或响应格式变化可能导致无数据。它们已通过本地样例解析测试，**尚无真实账号端到端验证**。不是上述服务的官方应用。
+
+离线模式可在该账号的 JSON 对象添加 snapshot 字段，例如 "snapshot":"copilot.json"。把该服务用量接口返回的原始 JSON 放在本地设置目录，组件将只读这个文件而不联网。快照须自行更新。底部检查时间仅说明程序何时读取数据。
+
+## 隐私与性能
+
+- 不上传统计数据，不开本地监听端口。Codex 使用官方子进程读取 account/rateLimits/read，结束即退出。CC Switch 的 .cc-switch/agy_accounts.json 会整体读入进程内存，仅展示 last_quota，不复制凭据。请勿分享应用数据目录。
+- v0.2.0 开发机 EXE 459 KiB。启动并收起，默认配置、Codex 未登录、读取本机 Antigravity 缓存时，15 秒样本工作集约 7.1 MiB，私有内存 1.47 MiB，系统报告 CPU 时间增量 0 ms。非长期保证，不含联网、CLI 子进程和弹窗绘制峰值。
+- Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板。旧版 C# 源码仅供查阅，不参与 Rust 构建。
+
+交互参考 [CodexBar](https://github.com/steipete/CodexBar)、[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools)、[CC Switch](https://github.com/farion1231/cc-switch)。本项目聚焦额度查看，不提供账号路由或自动切号。

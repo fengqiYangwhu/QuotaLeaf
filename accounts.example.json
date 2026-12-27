@@ -1,0 +1,10 @@
+{
+  "codex": 2,
+  "antigravity": true,
+  "accounts": [
+    {"provider":"Claude Code","label":"默认","enabled":false,"token_env":"QUOTALEAF_CLAUDE"},
+    {"provider":"Gemini CLI","label":"默认","enabled":false,"token_env":"QUOTALEAF_GEMINI","project":""},
+    {"provider":"Copilot","label":"默认","enabled":false,"token_env":"QUOTALEAF_COPILOT"},
+    {"provider":"Cursor","label":"默认","enabled":false,"token_env":"QUOTALEAF_CURSOR"}
+  ]
+}

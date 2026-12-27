@@ -1,0 +1,253 @@
+use super::*;
+use windows_sys::Win32::{Graphics::Gdi::*, System::Registry::*};
+unsafe fn dark() -> bool {
+    let mut value = 1u32;
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+        wide("AppsUseLightTheme").as_ptr(),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut value as *mut u32).cast(),
+        &mut 4,
+    );
+    value == 0
+}
+fn rgb(v: u32) -> u32 {
+    v.swap_bytes() >> 8
+}
+fn mix(a: u32, b: u32, f: f64) -> u32 {
+    let mut result = 0;
+    for shift in [0, 8, 16] {
+        let x = ((a >> shift) & 255) as f64;
+        let y = ((b >> shift) & 255) as f64;
+        result |= ((x + (y - x) * f).round() as u32) << shift
+    }
+    result
+}
+unsafe fn ring(dc: HDC, cx: i32, cy: i32, r: i32, f: f64, col: u32, track: u32, bg: u32) {
+    for y in -r..=r {
+        for x in -r..=r {
+            let dx = x as f64;
+            let dy = y as f64;
+            let radius = r as f64 * 0.79;
+            let opacity = (0.5 + r as f64 * 0.165 - (dx.hypot(dy) - radius).abs()).clamp(0., 1.);
+            if opacity > 0. {
+                let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+                SetPixelV(
+                    dc,
+                    cx + x,
+                    cy + y,
+                    rgb(mix(bg, if angle < f { col } else { track }, opacity)),
+                );
+            }
+        }
+    }
+}
+pub unsafe fn icon() -> HICON {
+    let mut bits = [0u8; 4096];
+    let mask = [0u8; 128];
+    for y in 0..32 {
+        for x in 0..32 {
+            let a = x as f64 - 15.5;
+            let b = y as f64 - 15.5;
+            let d = a.hypot(b);
+            let i = (y * 32 + x) * 4;
+            if (d - 11.7).abs() < 2.25 || d < 3.2 {
+                let c = if a > 0. && b < 0. {
+                    [0xff, 0xc4, 0x76, 255]
+                } else {
+                    [0xb3, 0xd5, 0x1d, 255]
+                };
+                bits[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    }
+    CreateIcon(null_mut(), 32, 32, 1, 32, mask.as_ptr(), bits.as_ptr())
+}
+pub unsafe fn draw(h: HWND, s: &State) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let target = BeginPaint(h, &mut ps);
+    let mut rc: RECT = zeroed();
+    GetClientRect(h, &mut rc);
+    let dc = CreateCompatibleDC(target);
+    let bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
+    let last = SelectObject(dc, bmp);
+    let px = |v: i32| (v * s.dpi + 48) / 96;
+    let night = dark();
+    let (bg, fg, dim, line, blue) = if night {
+        (0x22242b, 0xf6f7fc, 0xadb6c6, 0x373b45, 0x79baff)
+    } else {
+        (0xfafbfe, 0x1a2231, 0x637085, 0xe1e6ee, 0x076ad7)
+    };
+    let fill = |r: RECT, c| {
+        let b = CreateSolidBrush(rgb(c));
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    };
+    fill(rc, bg);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let text = |x, y, w: i32, z: i32, bold: bool, c, txt: &str| {
+        let font = CreateFontW(
+            -px(z),
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let old = SelectObject(dc, font);
+        SetTextColor(dc, rgb(c));
+        let mut r = RECT {
+            left: px(x),
+            top: px(y - 12),
+            right: px(x + w),
+            bottom: px(y + 12),
+        };
+        DrawTextW(
+            dc,
+            wide(txt).as_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        DeleteObject(font);
+    };
+    let divider = |y| {
+        fill(
+            RECT {
+                left: px(18),
+                top: px(y),
+                right: px(344),
+                bottom: px(y) + 1,
+            },
+            line,
+        )
+    };
+    text(18, 25, 140, 19, true, fg, "QuotaLeaf");
+    let common = s.rows.iter().all(|r| r.3 == ["5h", "7d"]);
+    if common {
+        text(153, 26, 95, 12, false, dim, "5 小时");
+        text(254, 26, 45, 12, false, dim, "7 天");
+    } else {
+        text(150, 26, 110, 12, false, dim, "剩余 / 重置");
+    }
+    text(
+        306,
+        26,
+        54,
+        12,
+        true,
+        blue,
+        if s.pinned { "已固定" } else { "固定" },
+    );
+    let t = data::now();
+    for (i, r) in s.rows.iter().skip(s.offset).take(s.visible()).enumerate() {
+        let y = 50 + i as i32 * 65;
+        divider(y);
+        text(18, y + 23, 123, 15, true, fg, &r.0);
+        text(18, y + 44, 131, 12, false, dim, &r.1);
+        let tone = match r.0.as_str() {
+            "Antigravity" => blue,
+            "Claude Code" => {
+                if night {
+                    0xffaf89
+                } else {
+                    0xc95b36
+                }
+            }
+            "Codex" if (i + s.offset) % 2 == 0 => {
+                if night {
+                    0x54dfbc
+                } else {
+                    0x008968
+                }
+            }
+            _ => {
+                if night {
+                    0xb4a1ff
+                } else {
+                    0x7255cf
+                }
+            }
+        };
+        for j in 0..2 {
+            let x = 153 + j as i32 * 101;
+            let (mut val, mut tm, mut frac) = ("—".into(), "—".into(), 0.);
+            if let Some(data::Meter(p, reset)) = r.2[j].as_ref() {
+                let dt = *reset - t;
+                if *reset == 0 || dt > 0 {
+                    val = format!("{:.0}%", p);
+                    frac = *p / 100.;
+                }
+                if *reset > 0 {
+                    tm = if dt <= 0 {
+                        "待刷新".into()
+                    } else if dt >= 86400 {
+                        format!("{}d {}h", dt / 86400, dt % 86400 / 3600)
+                    } else if dt >= 3600 {
+                        format!("{}h {}m", dt / 3600, dt % 3600 / 60)
+                    } else {
+                        format!("{}m", (dt + 59) / 60)
+                    };
+                }
+            }
+            let col = if frac < 0.15 {
+                if night {
+                    0xff967a
+                } else {
+                    0xd74d34
+                }
+            } else {
+                tone
+            };
+            ring(dc, px(x + 10), px(y + 23), px(10), frac, col, line, bg);
+            text(x + 26, y + 22, 61, 16, true, fg, &val);
+            let lower = if common {
+                tm
+            } else {
+                format!("{} · {}", r.3[j], tm)
+            };
+            text(x, y + 44, 98, 12, false, dim, &lower);
+        }
+    }
+    let footer = s.height() - 42;
+    divider(footer);
+    let info = if s.busy {
+        "刷新中…".into()
+    } else if s.rows.len() > s.visible() {
+        format!(
+            "{}–{} / {}  ·  滚轮翻页",
+            s.offset + 1,
+            s.offset + s.visible(),
+            s.rows.len()
+        )
+    } else {
+        if t - s.checked < 60 {
+            format!("{} 项  ·  刚刚检查", s.rows.len())
+        } else {
+            format!(
+                "{} 项  ·  {} 分钟前检查",
+                s.rows.len(),
+                (t - s.checked).max(0) / 60
+            )
+        }
+    };
+    text(18, footer + 21, 210, 12, false, dim, &info);
+    text(253, footer + 21, 40, 13, false, blue, "刷新");
+    text(308, footer + 21, 48, 13, false, blue, "设置");
+    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, last);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(h, &ps);
+}

@@ -1,4 +1,7 @@
 @echo off
 cd /d "%~dp0"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%TEMP%\quotaleaf-build"
+cargo build --release --locked
+if errorlevel 1 exit /b 1
 if not exist bin mkdir bin
-"%windir%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /out:bin\QuotaLeaf.exe *.cs
+copy /y "%CARGO_TARGET_DIR%\release\QuotaLeaf.exe" "bin\QuotaLeaf.exe"
