@@ -2,7 +2,7 @@
 
 Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
-[下载 v0.6.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.6.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
+[下载 v0.7.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.7.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
 
 <img src="preview/tray.png" width="394" alt="浅色托盘弹窗，使用合成示例数据">
 
@@ -32,6 +32,14 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 右键「高级配置文件」可打开 %LOCALAPPDATA%\\QuotaLeaf\\accounts.json。codex 是扫描的独立账号位置上限（0–20），不包含当前本机登录。antigravity 控制是否查询 agy。已有手动高级来源时，会跳过同服务的默认本机来源。
 
+## 双账号托盘
+
+有两个及以上 Codex 账号时默认显示两个圆环。① 和 ② 对应账号管理中排在最前面的两个 Codex，切换当前账号只会移动蓝点。拖动 Windows 托盘图标可以改变图标在任务栏的位置。若只看到一个，请展开时钟旁的「显示隐藏的图标」，把另一个也拖出来。
+
+- 悬停图标会在面板中标记对应行。单击固定，再点另一个图标可切换高亮。查看图标不会切换登录。
+- 正常时两个圆环分别为绿色和紫色，低于 25% 变为橙色，低于 10% 变为红色。灰色编号表示没有实时读数。
+- 在「设置 → 常规 → Codex 托盘」可切回「当前账号」。不足两个账号、隐私模式或选择静态图标时，托盘仅保留一个图标。
+
 ## 刷新、凭据与隐私
 
 <img src="preview/smart.png" width="48%" alt="高级设置"> <img src="preview/health.png" width="48%" alt="模拟账号的授权和刷新详情">
@@ -50,7 +58,7 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 点击面板右下角「设置」，或右键托盘图标选择「设置与账号管理」。
 
-- **常规** 选择每 1、5、15、30 或 60 分钟刷新。托盘圆环默认指示当前 Codex 的 5 小时剩余额度，可改成 7 天或静态图标。无法匹配当前账号或读数过期时使用静态图标。
+- **常规** 选择每 1、5、15、30 或 60 分钟刷新。托盘圆环默认显示 5 小时剩余额度，可改成 7 天或静态图标。
 - **通知** 每个账号的每个额度窗口首次低于 10% 时提醒一次。到达重置时间后，等下次读取确认新窗口和可用额度再通知。查询失败不会被视为重置。两个通知开关独立，显示效果受 Windows 通知设置和勿扰模式影响。
 - **开机自动启动** 默认关闭。开启时仅为当前 Windows 用户登记此 EXE 的路径，在登录后启动。移动文件前先关闭此项，再从新路径打开并启用。
 - **账号管理** 可添加账号、导入登录文件、重新授权、编辑别名和上下调整顺序。移除只停止监控，可从「已移除」恢复。移除非当前 Codex 时另有可选开关，可删除组件内的独立登录文件。删除后须重新授权。排序不会变更账号目录或登录身份。

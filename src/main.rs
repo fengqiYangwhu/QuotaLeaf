@@ -80,7 +80,9 @@ struct State {
     login_complete: bool,
     prefs: prefs::Prefs,
     alerts: prefs::Alerts,
-    ring_value: Option<(usize, i32)>,
+    second_icon: HICON,
+    icons: [Option<prefs::Ring>; 2],
+    focus_icon: usize,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 impl State {
@@ -294,6 +296,7 @@ impl State {
         InvalidateRect(h, null(), 0);
     }
     unsafe fn close(&mut self, h: HWND) {
+        self.focus_icon = 0;
         self.hovered = Hit::None;
         self.down = Hit::None;
         self.shown = false;
@@ -574,25 +577,29 @@ impl State {
                 InvalidateRect(h, null(), 0);
             }
 
-            TRAY => match l as u32 {
-                WM_MOUSEMOVE if !self.shown => {
+            TRAY if w == 1 || (w == 2 && !self.second_icon.is_null()) => match l as u32 {
+                WM_MOUSEMOVE if !self.shown || (!self.pinned && self.focus_icon != w) => {
                     let mut id: NOTIFYICONIDENTIFIER = zeroed();
                     id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
                     id.hWnd = h;
-                    id.uID = 1;
+                    id.uID = w as u32;
                     let mut rect = zeroed();
-                    GetCursorPos(&mut self.anchor);
-                    if self.demo
-                        || (Shell_NotifyIconGetRect(&id, &mut rect) == 0
-                            && PtInRect(&rect, self.anchor) != 0)
-                    {
+                    let mut pt = zeroed();
+                    GetCursorPos(&mut pt);
+                    // S_FALSE supplies the overflow chevron rather than the
+                    // actual icon rect. The tray callback identifies the icon.
+                    let hit = Shell_NotifyIconGetRect(&id, &mut rect);
+                    if self.demo || hit == 1 || (hit == 0 && PtInRect(&rect, pt) != 0) {
+                        self.anchor = pt;
+                        self.focus_account(w);
                         self.place(h)
                     }
                 }
                 WM_LBUTTONUP => {
-                    if self.pinned {
+                    if self.pinned && self.focus_icon == w {
                         self.close(h)
                     } else {
+                        self.focus_account(w);
                         self.pinned = true;
                         GetCursorPos(&mut self.anchor);
                         self.place(h);
@@ -768,12 +775,18 @@ impl State {
                 if self.busy && !self.demo {
                     self.monitor.save()
                 }
+                self.remove_second();
                 Shell_NotifyIconW(NIM_DELETE, &self.tray);
                 DestroyIcon(self.tray.hIcon);
                 PostQuitMessage(0);
             }
             m if m == self.restart => {
                 Shell_NotifyIconW(NIM_ADD, &self.tray);
+                if !self.second_icon.is_null() {
+                    DestroyIcon(self.second_icon);
+                    self.second_icon = null_mut();
+                }
+                self.update_icon(true);
             }
             _ => return None,
         }
@@ -922,7 +935,7 @@ fn main() {
         tray.uID = 1;
         tray.uFlags = NIF_ICON | NIF_MESSAGE;
         tray.uCallbackMessage = TRAY;
-        tray.hIcon = paint::icon(None);
+        tray.hIcon = paint::icon(None, 0, false);
         if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
             return;
         }
@@ -984,7 +997,9 @@ fn main() {
             login_complete: false,
             prefs: prefs::Prefs::load(),
             alerts: prefs::Alerts::load(),
-            ring_value: None,
+            icons: [None, None],
+            second_icon: null_mut(),
+            focus_icon: 0,
         };
         if demo {
             state.anchor = POINT {

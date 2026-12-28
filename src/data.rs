@@ -245,7 +245,7 @@ pub fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.6.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.7.0"}}}"#,
             ),
             (
                 2,

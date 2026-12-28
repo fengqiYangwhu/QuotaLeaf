@@ -363,6 +363,12 @@ fn save_profile(i: usize, v: V, expected: &str) -> Outcome<()> {
             reordered = true;
         }
     }
+    // The native login precedes unranked managed profiles. Keep its position
+    // when switching away creates its first managed slot.
+    if !reordered && !prefs.order.contains(&uid) && active() == id {
+        prefs.order.push(uid);
+        reordered = true;
+    }
     if saved != prefs.removed.len() || reordered {
         prefs.save()?;
     }

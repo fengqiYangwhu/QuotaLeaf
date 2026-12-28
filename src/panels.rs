@@ -29,6 +29,7 @@ enum Action {
     Page(Page),
     Interval(u32),
     Ring(usize),
+    Dual(bool),
     Low,
     Adaptive,
     Private,
@@ -236,6 +237,20 @@ impl Panel {
             }
             Action::Interval(v) => self.prefs.interval = v,
             Action::Ring(v) => self.prefs.ring = v,
+            Action::Dual(v) => {
+                self.prefs.dual = v;
+                if v && self.prefs.ring == 2 {
+                    self.prefs.ring = 0
+                }
+                self.msg = if self.prefs.private {
+                    "隐私模式下仅显示静态图标"
+                } else if v {
+                    "按账号顺序显示前两个 Codex，蓝点表示当前账号"
+                } else {
+                    "仅显示当前账号"
+                }
+                .into();
+            }
             Action::Adaptive => self.prefs.adaptive = !self.prefs.adaptive,
             Action::Private => self.prefs.private = !self.prefs.private,
             Action::Updates => self.prefs.updates = !self.prefs.updates,
@@ -346,7 +361,10 @@ impl Panel {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.prefs = self.prefs.clone();
-                    if self.prefs.private != old.private {
+                    if self.prefs.private != old.private
+                        || self.prefs.dual != old.dual
+                        || self.prefs.ring != old.ring
+                    {
                         st.update_icon(true);
                         InvalidateRect(GetWindow(h, GW_OWNER), null(), 0);
                     }
@@ -968,8 +986,8 @@ impl Canvas {
         }
     }
     unsafe fn general(&mut self, p: &Panel) {
-        self.rect(Area(24, 76, 460, 135), 15, self.box_bg);
-        self.title(43, 106, 120, "自动刷新");
+        self.rect(Area(24, 72, 460, 166), 15, self.box_bg);
+        self.title(43, 100, 120, "自动刷新");
         let items = [1, 5, 15, 30, 60].map(|n| {
             (
                 match n {
@@ -983,14 +1001,24 @@ impl Canvas {
                 p.prefs.interval == n,
             )
         });
-        self.segment(175, 90, 290, &items);
-        self.rect(Area(43, 138, 420, 1), 0, self.line);
-        self.title(43, 162, 124, "托盘圆环");
-        self.hint(43, 185, 139, "当前 Codex 账号");
+        self.segment(175, 83, 290, &items);
+        self.rect(Area(43, 126, 420, 1), 0, self.line);
+        self.title(43, 154, 137, "Codex 托盘");
+        self.segment(
+            209,
+            137,
+            256,
+            &[
+                ("当前账号", Action::Dual(false), !p.prefs.dual),
+                ("双账号", Action::Dual(true), p.prefs.dual),
+            ],
+        );
+        self.rect(Area(43, 181, 420, 1), 0, self.line);
+        self.title(43, 209, 124, "托盘圆环");
         let ring = p.prefs.ring;
         self.segment(
             209,
-            155,
+            192,
             256,
             &[
                 ("5 小时", Action::Ring(0), ring == 0),
@@ -998,25 +1026,25 @@ impl Canvas {
                 ("静态图标", Action::Ring(2), ring == 2),
             ],
         );
-        self.rect(Area(24, 224, 460, 130), 15, self.box_bg);
+        self.rect(Area(24, 249, 460, 124), 15, self.box_bg);
         self.toggle(
-            257,
+            280,
             "低额度提醒",
             "剩余额度低于 10% 时通知一次",
             p.prefs.low,
             Action::Low,
         );
-        self.rect(Area(43, 288, 420, 1), 0, self.line);
+        self.rect(Area(43, 311, 420, 1), 0, self.line);
         self.toggle(
-            321,
+            342,
             "额度恢复提醒",
             "查询确认额度重置后通知",
             p.prefs.recovered,
             Action::Reset,
         );
-        self.rect(Area(24, 367, 460, 66), 15, self.box_bg);
+        self.rect(Area(24, 384, 460, 64), 15, self.box_bg);
         self.toggle(
-            400,
+            416,
             "开机自动启动",
             "登录 Windows 后在系统托盘运行",
             p.auto,
@@ -1689,6 +1717,9 @@ impl Canvas {
             "演示模式 · 不保存改动"
         } else {
             match p.page {
+                Page::General if p.prefs.dual && !p.prefs.private && p.prefs.ring < 2 => {
+                    "按列表顺序显示前两个 Codex，蓝点表示当前账号"
+                }
                 Page::General => "更改自动保存",
                 Page::Accounts if p.prefs.private => "隐私模式 · 点击左侧图标查看凭据与刷新",
                 Page::Accounts => "点击左侧图标查看凭据与刷新，点名称改备注",
