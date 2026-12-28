@@ -90,3 +90,5 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 - Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板。旧版 C# 源码仅供查阅，不参与 Rust 构建。
 
 交互参考 [CodexBar](https://github.com/steipete/CodexBar)、[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools)、[CC Switch](https://github.com/farion1231/cc-switch)。仅在用户操作时切换本地账号，不做自动路由。
+
+研究生效率工具箱（原创学术模板与小工具）：https://ifdian.net/a/gradtoolbox
