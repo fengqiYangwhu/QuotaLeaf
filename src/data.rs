@@ -17,9 +17,10 @@ pub struct Row(
     pub String,
     pub [Option<Meter>; 2],
     pub [&'static str; 2],
-    pub String, // Stable local alias key.
-    pub bool,   // Has renewable Codex authorization.
-    pub usize,  // Source slot, independent of display order.
+    pub String,   // Stable local alias key.
+    pub bool,     // Has renewable Codex authorization.
+    pub usize,    // Source slot, independent of display order.
+    pub [i64; 2], // Last valid reading time for cached meters, zero for live data.
 );
 pub fn now() -> i64 {
     SystemTime::now()
@@ -73,6 +74,7 @@ fn row(name: &str, label: &str) -> Row {
         String::new(),
         false,
         0,
+        [0; 2],
     )
 }
 fn codex(v: &V, label: &str) -> Row {
@@ -223,9 +225,9 @@ pub fn login(i: usize, id: &str) -> local::Outcome<()> {
     outcome
 }
 // Avoid racing official CLI refreshes against a switch or a renewed login.
-pub static PROFILE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static PROFILE_IO: std::sync::RwLock<()> = std::sync::RwLock::new(());
 pub fn query(i: usize) -> Option<V> {
-    let _guard = PROFILE_IO.lock().ok()?;
+    let _guard = PROFILE_IO.read().ok()?;
     let mut p = cmd(i)?
         .arg("app-server")
         .creation_flags(0x08000000)
@@ -243,7 +245,7 @@ pub fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.5.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.6.0"}}}"#,
             ),
             (
                 2,
@@ -365,8 +367,10 @@ pub fn ag_count(cfg: &V) -> usize {
 pub fn empty_row() -> Row {
     row("QuotaLeaf", "点击添加账号")
 }
-pub fn load() -> Vec<Row> {
-    discover(true)
+pub struct Source {
+    pub id: String,
+    pub uid: String,
+    pub run: Box<dyn FnOnce() -> Vec<Row> + Send>,
 }
 fn should_link(
     current: &str,
@@ -375,84 +379,99 @@ fn should_link(
 ) -> bool {
     !current.is_empty() && !known.contains(current) && !removed.iter().any(|id| id == current)
 }
-pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
-    let prefs = crate::prefs::Prefs::load();
-    let removed = prefs.removed.clone();
+pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<Source>> {
     let settings = read(config());
     if !settings.is_object() {
-        return vec![row("QuotaLeaf", "配置格式错误")];
+        return None;
     }
-    let ag_count = ag_count(&settings);
-    let extra_settings = settings.clone();
-    let linked_prefs = prefs.clone();
-    let linked = thread::spawn(move || connect::detect_extras(&extra_settings, &linked_prefs));
-    let ag = thread::spawn(move || {
-        let mut rows = vec![];
-        for i in 1..=ag_count {
-            if removed.contains(&format!("agy:账号 {i:02}")) {
-                continue;
-            }
-            if !connect::signed_ag(i) {
-                continue;
-            }
-            let start = rows.len();
-            parse_ag(
-                &query_ag(i).unwrap_or_default(),
-                &format!("账号 {i:02}"),
-                &mut rows,
-            );
-            for r in &mut rows[start..] {
-                r.6 = i;
-            }
-        }
-        rows
-    });
-    let mut rows = Vec::new();
+    let mut jobs = vec![];
     let current = local::active();
     let mut known = std::collections::HashSet::new();
     for i in 1..=settings["codex"].as_u64().unwrap_or(0).min(20) as usize {
         let (id, renewable) = local::info(i);
-        if id.is_empty() || !known.insert(id.clone()) {
+        let uid = format!("codex-{i}");
+        if id.is_empty() || !known.insert(id.clone()) || prefs.removed.contains(&uid) {
             continue;
         }
-        if prefs.removed.contains(&format!("codex-{i}")) {
-            continue;
-        }
-        let label = format!("账号 {:02}", i);
-        let mut r = codex(&query(i).unwrap_or_default(), &label);
-        let mut fallback = false;
-        if r.2.iter().all(Option::is_none) && id == current && !renewable {
-            if let Some(limits) = query(0).filter(|_| local::active() == current) {
-                r = codex(&limits, &label);
-                fallback = true;
-            }
-        }
-        if r.2.iter().all(Option::is_none) {
-            r.1.push_str(" · 查询失败")
-        }
-        r.4 = id;
-        r.5 = renewable;
-        r.6 = i;
-        if allow_mirror && !fallback && r.2.iter().any(Option::is_some) {
-            local::mirror(i)
-        }
-        rows.push(r)
+        let active = id == current;
+        jobs.push(Source {
+            id: id.clone(),
+            uid,
+            run: Box::new(move || {
+                let label = format!("账号 {i:02}");
+                let mut r = codex(&query(i).unwrap_or_default(), &label);
+                let mut fallback = false;
+                if r.2.iter().all(Option::is_none) && active && !renewable && local::active() == id
+                {
+                    if let Some(limits) = query(0).filter(|_| local::active() == id) {
+                        r = codex(&limits, &label);
+                        fallback = true;
+                    }
+                }
+                if local::info(i).0 != id {
+                    return vec![];
+                }
+                r.4 = id;
+                r.5 = renewable;
+                r.6 = i;
+                if allow_mirror && !fallback && r.2.iter().any(Option::is_some) {
+                    local::mirror(i)
+                }
+                vec![r]
+            }),
+        });
     }
     if should_link(&current, &known, &prefs.removed) {
-        // Keep the active login in its native CLI home, never copy a refresh token.
-        if let Some(limits) = query(0) {
-            if local::active() == current {
-                let mut live = codex(&limits, "本机登录");
-                if live.2.iter().all(Option::is_none) {
-                    live.1.push_str(" · 暂无额度")
-                }
-                live.4 = current;
-                rows.insert(0, live);
-            }
-        }
+        jobs.insert(
+            0,
+            Source {
+                id: current.clone(),
+                uid: current.clone(),
+                run: Box::new(move || {
+                    let limits = query(0);
+                    if local::active() != current {
+                        return vec![];
+                    }
+                    let mut live = codex(&limits.unwrap_or_default(), "本机登录");
+                    live.4 = current;
+                    vec![live]
+                }),
+            },
+        )
     }
-    rows.extend(ag.join().unwrap_or_default());
-    rows.extend(linked.join().unwrap_or_default());
+    for i in 1..=ag_count(&settings) {
+        let id = format!("agy:账号 {i:02}");
+        if prefs.removed.contains(&id) {
+            continue;
+        }
+        jobs.push(Source {
+            id: id.clone(),
+            uid: id,
+            run: Box::new(move || {
+                if !connect::signed_ag(i) {
+                    return vec![];
+                }
+                let mut rows = vec![];
+                parse_ag(
+                    &query_ag(i).unwrap_or_default(),
+                    &format!("账号 {i:02}"),
+                    &mut rows,
+                );
+                for r in &mut rows {
+                    r.6 = i
+                }
+                rows
+            }),
+        })
+    }
+    for (p, i) in connect::links(&settings, prefs) {
+        let id = connect::source(p, i);
+        jobs.push(Source {
+            id: id.clone(),
+            uid: id,
+            run: Box::new(move || connect::read_link(p, i).into_iter().collect()),
+        })
+    }
     for a in settings["accounts"]
         .as_array()
         .into_iter()
@@ -461,6 +480,9 @@ pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
         .take(40)
     {
         let name = a["provider"].as_str().unwrap_or("");
+        if !connect::PROVIDERS[2..].contains(&name) {
+            continue;
+        }
         let label = a["label"].as_str().unwrap_or("默认");
         let id = format!(
             "{}:{}",
@@ -470,25 +492,35 @@ pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
                 .or_else(|| a["token_env"].as_str())
                 .unwrap_or(label)
         );
-        if prefs.removed.contains(&id) {
+        if prefs.removed.contains(&id) || jobs.iter().any(|j| j.id == id) {
             continue;
         }
-        let v = if let Some(file) = a["snapshot"].as_str() {
-            read(root().join(file))
-        } else {
-            crate::http::fetch(name, a).unwrap_or_default()
-        };
-        let mut r = extra(name, label, &v);
-        r.4 = id;
-        if r.2.iter().all(Option::is_none) {
-            r.1.push_str(" · 无数据")
-        }
-        rows.push(r)
+        let mut r = extra(name, label, &V::Null);
+        r.4 = id.clone();
+        let a = a.clone();
+        jobs.push(Source {
+            id: id.clone(),
+            uid: id,
+            run: Box::new(move || {
+                let v = if let Some(file) = a["snapshot"].as_str() {
+                    read(root().join(file))
+                } else {
+                    crate::http::fetch(&r.0, &a).unwrap_or_default()
+                };
+                r.2 = extra(&r.0, &r.1, &v).2;
+                vec![r]
+            }),
+        });
     }
-    if rows.is_empty() {
-        rows.push(empty_row())
-    }
-    rows
+    Some(jobs)
+}
+#[cfg(test)]
+pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
+    sources(&crate::prefs::Prefs::load(), allow_mirror)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|s| (s.run)())
+        .collect()
 }
 pub fn demo() -> Vec<Row> {
     [
@@ -511,6 +543,7 @@ pub fn demo() -> Vec<Row> {
             format!("demo:{n}:{l}"),
             a != 12.,
             index + 1,
+            [0; 2],
         )
     })
     .collect()

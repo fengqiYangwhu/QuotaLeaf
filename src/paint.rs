@@ -164,7 +164,19 @@ pub unsafe fn draw(h: HWND, s: &State) {
         }
     };
     text(18, 20, 155, 18, true, fg, "QuotaLeaf");
-    text(18, 43, 168, 11, false, dim, &s.model);
+    text(
+        18,
+        43,
+        168,
+        11,
+        false,
+        dim,
+        if s.prefs.private {
+            "隐私模式"
+        } else {
+            &s.model
+        },
+    );
     let common = s.rows.iter().all(|r| r.3 == ["5h", "7d"]);
     if common {
         text(191, 32, 95, 12, false, dim, "5 小时");
@@ -201,13 +213,15 @@ pub unsafe fn draw(h: HWND, s: &State) {
             continue;
         }
         let hit = Hit::Alias(index);
-        let editable = !r.4.is_empty();
+        let editable = !s.prefs.private && !r.4.is_empty();
         let codex = r.0 == "Codex";
         let alias = s.aliases[&r.4].as_str().filter(|n| !n.is_empty());
         if editable && s.hovered == hit {
             pill(hit, 9, y + 32, if codex { 112 } else { 169 }, blue, 0.)
         }
-        let label = if let Some(a) = alias {
+        let label = if s.prefs.private {
+            format!("账号 {:02}", index + 1)
+        } else if let Some(a) = alias {
             if r.0 == "Antigravity" || (r.0 == "Claude Code" && r.2.iter().all(Option::is_none)) {
                 format!("{a} · {}", r.1.split_once(" · ").map(|t| t.1).unwrap_or(""))
             } else {
@@ -241,7 +255,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
                 "✎",
             );
         }
-        if codex && editable {
+        if codex {
             let current = r.4 == s.active;
             let unknown = s.active.is_empty() || (r.6 == 0 && !current);
             let c = if current {
@@ -283,6 +297,9 @@ pub unsafe fn draw(h: HWND, s: &State) {
                 },
             );
         }
+        if s.hovered == Hit::One(index) {
+            pill(Hit::One(index), 184, y + 32, 202, blue, 0.08)
+        }
         let tone = match r.0.as_str() {
             "Antigravity" => blue,
             "Claude Code" => {
@@ -312,7 +329,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
             let (mut val, mut tm, mut frac) = ("—".into(), "—".into(), 0.);
             if let Some(data::Meter(p, reset)) = r.2[j].as_ref() {
                 let dt = *reset - t;
-                if *reset == 0 || dt > 0 {
+                if *reset == 0 || dt > 0 || r.7[j] > 0 {
                     val = format!("{:.0}%", p);
                     frac = *p / 100.;
                 }
@@ -328,7 +345,19 @@ pub unsafe fn draw(h: HWND, s: &State) {
                     };
                 }
             }
-            let col = if frac < 0.10 {
+            if s.monitor.pending(&r.4) && j == 0 {
+                tm = if r.7[j] > 0 {
+                    "缓存 · 刷新中"
+                } else {
+                    "刷新中…"
+                }
+                .into()
+            } else if r.7[j] > 0 {
+                tm = format!("缓存 {}", monitor::age(r.7[j]))
+            }
+            let col = if r.7[j] > 0 {
+                dim
+            } else if frac < 0.10 {
                 if night {
                     0xff967a
                 } else {
@@ -338,7 +367,15 @@ pub unsafe fn draw(h: HWND, s: &State) {
                 tone
             };
             ring(dc, px(x + 10), px(y + 23), px(10), frac, col, line, bg);
-            text(x + 26, y + 22, 61, 16, true, fg, &val);
+            text(
+                x + 26,
+                y + 22,
+                61,
+                16,
+                true,
+                if r.7[j] > 0 { dim } else { fg },
+                &val,
+            );
             let lower = if common {
                 tm
             } else {
@@ -351,6 +388,16 @@ pub unsafe fn draw(h: HWND, s: &State) {
     divider(footer);
     let info = if let Some(m) = s.job {
         m.into()
+    } else if let Hit::One(i) = s.hovered {
+        if let Some(r) = s.rows.get(i) {
+            if let Some(h) = s.monitor.health.get(&r.4) {
+                format!("{} · {} · 点击刷新此账号", h.status, monitor::age(h.last))
+            } else {
+                "点击刷新此账号".into()
+            }
+        } else {
+            String::new()
+        }
     } else if !s.notice.is_empty() {
         s.notice.clone()
     } else if matches!(s.hovered, Hit::Alias(_)) {

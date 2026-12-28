@@ -12,6 +12,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     General,
+    Smart,
+    Health(usize),
     Accounts,
     Add,
     Remove(usize),
@@ -28,6 +30,12 @@ enum Action {
     Interval(u32),
     Ring(usize),
     Low,
+    Adaptive,
+    Private,
+    Updates,
+    Check(bool),
+    One(usize),
+    Rate(usize, u64),
     Reset,
     Startup,
     Prev,
@@ -172,7 +180,7 @@ impl Panel {
         if del && !self.demo {
             let forget = || -> local::Outcome<()> {
                 let _guard = data::PROFILE_IO
-                    .try_lock()
+                    .try_write()
                     .map_err(|_| "正在查询，请稍后再试")?;
                 if local::active() == r.4 || local::info(r.6).0 != r.4 {
                     return Err("登录状态发生变化，请刷新");
@@ -214,7 +222,12 @@ impl Panel {
                 EndDialog(h, 1);
                 return Ok(());
             }
-            Action::Page(p) => self.to(p),
+            Action::Page(p) => {
+                self.to(p);
+                if matches!(p, Page::Smart | Page::Health(_)) {
+                    SetTimer(h, 21, 350, None);
+                }
+            }
             Action::Prev => self.first = self.first.saturating_sub(5),
             Action::Next => {
                 if self.first + 5 < self.list_len() {
@@ -223,6 +236,38 @@ impl Panel {
             }
             Action::Interval(v) => self.prefs.interval = v,
             Action::Ring(v) => self.prefs.ring = v,
+            Action::Adaptive => self.prefs.adaptive = !self.prefs.adaptive,
+            Action::Private => self.prefs.private = !self.prefs.private,
+            Action::Updates => self.prefs.updates = !self.prefs.updates,
+            Action::Check(install) => {
+                if self.demo {
+                    self.msg = "演示模式不检查更新".into()
+                } else {
+                    update::check(true, install);
+                    SetTimer(h, 21, 350, None);
+                }
+            }
+            Action::One(i) => {
+                if self.demo {
+                    self.msg = "演示数据已刷新".into()
+                } else {
+                    STATE.with(|s| {
+                        if let Some(st) = s.borrow_mut().as_mut() {
+                            st.schedule(GetWindow(h, GW_OWNER), Some(&self.rows[i].4), false)
+                        }
+                    });
+                    self.msg = "正在刷新此账号…".into();
+                    SetTimer(h, 21, 350, None);
+                }
+            }
+            Action::Rate(i, n) => {
+                let id = &self.rows[i].4;
+                if n == 0 {
+                    self.prefs.rates.as_object_mut().unwrap().remove(id);
+                } else {
+                    self.prefs.rates[id] = n.into()
+                }
+            }
             Action::Low => self.prefs.low = !self.prefs.low,
             Action::Reset => self.prefs.recovered = !self.prefs.recovered,
             Action::Startup => {
@@ -248,6 +293,9 @@ impl Panel {
                 }
             }
             Action::Rename(i) => {
+                if self.prefs.private {
+                    return Err("隐私模式已隐藏别名");
+                }
                 let r = &self.rows[i];
                 if let Some(v) = alias(h, &r.0, self.aliases[&r.4].as_str().unwrap_or("")) {
                     if !self.demo {
@@ -294,6 +342,36 @@ impl Panel {
             if let Err(e) = self.persist() {
                 self.prefs = old;
                 return Err(e);
+            }
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.prefs = self.prefs.clone();
+                    if self.prefs.private != old.private {
+                        st.update_icon(true);
+                        InvalidateRect(GetWindow(h, GW_OWNER), null(), 0);
+                    }
+                    if old.rates != self.prefs.rates
+                        || old.interval != self.prefs.interval
+                        || old.adaptive != self.prefs.adaptive
+                    {
+                        for (key, health) in &mut st.monitor.health {
+                            if !matches!(action,Action::Rate(i,_) if self.rows[i].4!=*key) {
+                                let subset = st
+                                    .rows
+                                    .iter()
+                                    .filter(|r| r.4 == *key)
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                health.next =
+                                    data::now() + health.delay(&st.prefs, key, &subset, data::now())
+                            }
+                        }
+                    }
+                }
+            });
+            if !self.demo && !old.updates && self.prefs.updates {
+                update::check(false, true);
+                SetTimer(h, 21, 350, None);
             }
             if self.msg.is_empty() {
                 self.msg = "已保存".into()
@@ -346,6 +424,7 @@ pub unsafe fn settings(h: HWND, page: usize, reason: isize) {
         let mut p = Panel::new(match page {
             1 => Page::Accounts,
             2 => Page::Add,
+            3 => Page::Smart,
             _ => Page::General,
         });
         p.installed = if state.demo {
@@ -382,16 +461,13 @@ pub unsafe fn settings(h: HWND, page: usize, reason: isize) {
         let state = b.as_mut().unwrap();
         state.modal = false;
         state.leave = None;
-        let changed = state.prefs.interval != p.prefs.interval;
         state.prefs = p.prefs;
         state.aliases = p.aliases;
         state.prefs.sort(&mut state.rows);
         state.down = Hit::None;
         state.hovered = Hit::None;
         state.offset = 0;
-        if changed && !state.demo {
-            SetTimer(h, 1, state.prefs.interval * 60000, None);
-        }
+
         state.update_icon(false);
         if state.shown {
             state.place(h)
@@ -507,6 +583,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
             if p.scanning {
                 SetTimer(h, 20, 250, None);
             }
+            if p.page == Page::Smart && update::state().0 {
+                SetTimer(h, 21, 350, None);
+            }
             if p.page == Page::Alias {
                 let edit = CreateWindowExW(
                     0,
@@ -547,8 +626,35 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
             InvalidateRect(h, null(), 0);
             return 0;
         }
+        WM_TIMER if w == 21 => {
+            let mut wait = update::state().0;
+            if let Page::Health(i) = p.page {
+                STATE.with(|s| {
+                    if let Ok(b) = s.try_borrow() {
+                        if let Some(st) = b.as_ref() {
+                            let id = &p.rows[i].4;
+                            if st.monitor.pending(id) {
+                                wait = true
+                            } else {
+                                if let Some(r) = st.rows.iter().find(|r| r.4 == *id) {
+                                    p.rows[i] = r.clone();
+                                }
+                                if p.msg == "正在刷新此账号…" {
+                                    p.msg = "已完成查询".into()
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+            if !wait {
+                KillTimer(h, 21);
+            }
+            InvalidateRect(h, null(), 0);
+            return 1;
+        }
         WM_TIMER if w == 20 && p.scanning => {
-            if !matches!(p.page, Page::Remove(_)) && p.press == Action::None {
+            if !matches!(p.page, Page::Remove(_) | Page::Health(_)) && p.press == Action::None {
                 STATE.with(|s| {
                     if let Ok(b) = s.try_borrow() {
                         if let Some(st) = b.as_ref().filter(|s| !s.busy) {
@@ -846,16 +952,17 @@ impl Canvas {
         );
         if p.page != Page::Alias {
             self.segment(
-                238,
+                198,
                 20,
-                199,
+                241,
                 &[
                     ("常规", Action::Page(Page::General), p.page == Page::General),
                     (
                         "账号管理",
                         Action::Page(Page::Accounts),
-                        p.page != Page::General,
+                        !matches!(p.page, Page::General | Page::Smart),
                     ),
+                    ("高级", Action::Page(Page::Smart), p.page == Page::Smart),
                 ],
             );
         }
@@ -915,6 +1022,233 @@ impl Canvas {
             p.auto,
             Action::Startup,
         );
+    }
+    unsafe fn smart(&mut self, p: &Panel) {
+        self.rect(Area(24, 76, 460, 144), 16, self.box_bg);
+        self.toggle(
+            112,
+            "自适应刷新",
+            "低额度和重置前后加快，失败后逐步降低频率",
+            p.prefs.adaptive,
+            Action::Adaptive,
+        );
+        self.rect(Area(43, 148, 420, 1), 0, self.line);
+        self.toggle(
+            184,
+            "隐私模式",
+            "隐藏别名、模型与托盘读数，暂停通知",
+            p.prefs.private,
+            Action::Private,
+        );
+        self.rect(Area(24, 234, 460, 143), 16, self.box_bg);
+        self.toggle(
+            270,
+            "GitHub 自动更新",
+            "每天检查稳定版，校验后安装，重启组件生效",
+            p.prefs.updates,
+            Action::Updates,
+        );
+        self.rect(Area(43, 305, 420, 1), 0, self.line);
+        let (busy, msg, available) = update::state();
+        self.title(43, 328, 250, &format!("QuotaLeaf  v{}", update::VERSION));
+        self.hint(
+            43,
+            352,
+            310,
+            if msg.is_empty() {
+                "来源  ·  fengqiYangwhu / QuotaLeaf"
+            } else {
+                &msg
+            },
+        );
+        self.button(
+            Area(354, 324, 108, 34),
+            if busy || update::installed() {
+                Action::None
+            } else {
+                Action::Check(available)
+            },
+            if busy {
+                "请稍候"
+            } else if update::installed() {
+                "已安装"
+            } else if available {
+                "安装更新"
+            } else {
+                "检查更新"
+            },
+            self.blue,
+            mix(self.box_bg, self.blue, 0.1),
+            13,
+        );
+        self.hint(
+            29,
+            405,
+            449,
+            "断网时保留上次有效读数，缓存由 Windows 加密。",
+        );
+        self.hint(
+            29,
+            429,
+            449,
+            "在「账号管理」点击左侧图标，查看授权状态或单独设置刷新。",
+        );
+    }
+    unsafe fn health(&mut self, p: &Panel, i: usize) {
+        let r = &p.rows[i];
+        let id = &r.4;
+        let (mut health, pending) = STATE.with(|s| {
+            s.try_borrow()
+                .ok()
+                .and_then(|b| {
+                    b.as_ref().map(|st| {
+                        (
+                            st.monitor.health.get(id).cloned().unwrap_or_default(),
+                            st.monitor.pending(id),
+                        )
+                    })
+                })
+                .unwrap_or_default()
+        });
+        if p.demo {
+            health.last = data::now() - 123;
+            health.next =
+                data::now() + health.delay(&p.prefs, id, std::slice::from_ref(r), data::now());
+            health.expires = data::now() + 72000;
+        }
+        let title = if p.prefs.private {
+            format!("账号 {:02}", i + 1)
+        } else {
+            r.display(&p.aliases)
+        };
+        self.label(
+            26,
+            94,
+            326,
+            17,
+            600,
+            self.fg,
+            false,
+            &format!("{}  ·  {}", r.0, title),
+        );
+        self.button(
+            Area(373, 76, 111, 34),
+            if pending {
+                Action::None
+            } else {
+                Action::One(i)
+            },
+            if pending {
+                "刷新中…"
+            } else {
+                "仅刷新此号"
+            },
+            self.blue,
+            mix(self.bg, self.blue, 0.10),
+            13,
+        );
+        self.rect(Area(24, 126, 460, 192), 15, self.box_bg);
+        let state = if pending {
+            "正在查询"
+        } else if health.status.is_empty() {
+            if p.demo {
+                "正常"
+            } else {
+                "等待检测"
+            }
+        } else {
+            health.status
+        };
+        let exp = if health.expires > 0 {
+            let diff = health.expires - data::now();
+            if diff <= 0 {
+                "访问令牌已到期".into()
+            } else if diff < 3600 {
+                format!("访问令牌约 {} 分钟后到期", diff / 60 + 1)
+            } else {
+                format!("访问令牌约 {} 小时后到期", diff / 3600)
+            }
+        } else {
+            "未提供到期时间".into()
+        };
+        let kind = if r.0 == "Codex" {
+            if r.6 == 0 {
+                "本机登录"
+            } else if r.5 {
+                "可续期"
+            } else {
+                "临时授权"
+            }
+        } else if r.4.contains(":local-") || r.0 == "Antigravity" {
+            "官方客户端"
+        } else {
+            "手动来源"
+        };
+        let cache = if r.7 != [0; 2] { " · 含缓存" } else { "" };
+        let next = if pending {
+            "刷新中".into()
+        } else if health.next == 0 {
+            "等待调度".into()
+        } else {
+            format!(
+                "约 {} 分钟后",
+                ((health.next - data::now() + 59) / 60).max(1)
+            )
+        };
+        for (j, (k, v)) in [
+            ("查询状态", format!("{state}{cache}")),
+            ("凭据", format!("{kind} · {exp}")),
+            (
+                "上次成功",
+                format!(
+                    "{} · 连续失败 {} 次",
+                    monitor::age(health.last),
+                    health.failures
+                ),
+            ),
+            ("下次刷新", next),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 150 + j as i32 * 47;
+            if j != 0 {
+                self.rect(Area(42, y - 23, 422, 1), 0, self.line)
+            }
+            self.hint(43, y, 103, k);
+            self.label(
+                158,
+                y,
+                310,
+                13,
+                600,
+                if j == 0 {
+                    if health.failures > 0 {
+                        self.red
+                    } else {
+                        self.green
+                    }
+                } else {
+                    self.fg
+                },
+                false,
+                v,
+            );
+        }
+        self.rect(Area(24, 331, 460, 111), 15, self.box_bg);
+        self.title(43, 356, 160, "独立刷新间隔");
+        self.hint(179, 356, 298, "固定间隔优先于自适应刷新");
+        let rate = p.prefs.rates[id].as_u64().unwrap_or(0);
+        let options = [
+            (0, "跟随"),
+            (1, "1 分"),
+            (5, "5 分"),
+            (15, "15 分"),
+            (30, "30 分"),
+            (60, "60 分"),
+        ]
+        .map(|(n, t)| (t, Action::Rate(i, n), rate == n));
+        self.segment(42, 382, 424, &options);
     }
     unsafe fn accounts(&mut self, p: &Panel) {
         self.label(
@@ -1007,8 +1341,18 @@ impl Canvas {
                 true,
                 &r.0.chars().next().unwrap_or('?').to_string(),
             );
-            let editable = !r.4.is_empty();
-            let name = r.display(&p.aliases);
+            self.controls
+                .push((Area(28, y + 4, 48, 51), Action::Page(Page::Health(i))));
+            if self.hover == Action::Page(Page::Health(i)) {
+                self.rect(Area(38, y + 13, 34, 34), 11, mix(self.box_bg, tone, 0.23));
+                self.label(38, y + 30, 34, 17, 600, tone, true, "›");
+            }
+            let editable = !p.prefs.private && !r.4.is_empty();
+            let name = if p.prefs.private {
+                format!("账号 {:02}", i + 1)
+            } else {
+                r.display(&p.aliases)
+            };
             if self.hover == Action::Rename(i) {
                 self.rect(
                     Area(77, y + 5, 171, 49),
@@ -1022,9 +1366,11 @@ impl Canvas {
                     .push((Area(77, y + 5, 171, 49), Action::Rename(i)));
                 self.hint(229, y + 20, 20, "✎");
             }
-            let active = editable && r.4 == p.active;
+            let active = !r.4.is_empty() && r.4 == p.active;
             let linked = r.4.contains(":local-") || (r.0 == "Codex" && r.6 == 0);
-            let context = if r.0 == "Claude Code" && linked && r.2.iter().all(Option::is_none) {
+            let context = if r.7 != [0; 2] {
+                "上次有效值"
+            } else if r.0 == "Claude Code" && linked && r.2.iter().all(Option::is_none) {
                 r.1.rsplit(" · ").next().unwrap_or("暂无额度")
             } else if r.2.iter().all(Option::is_none) {
                 "暂无额度"
@@ -1037,7 +1383,7 @@ impl Canvas {
             } else if r.0 == "Codex" {
                 if r.5 {
                     "可续期"
-                } else if editable {
+                } else if !r.4.is_empty() {
                     "临时授权"
                 } else {
                     "未登录"
@@ -1222,7 +1568,9 @@ impl Canvas {
         self.rect(Area(24, 125, 460, 295), 15, self.box_bg);
         for (i, k) in p.prefs.removed.iter().enumerate().skip(p.first).take(5) {
             let y = 155 + (i - p.first) as i32 * 59;
-            let label = if let Some(n) = k.strip_prefix("codex-") {
+            let label = if p.prefs.private {
+                format!("账号 {:02}", i + 1)
+            } else if let Some(n) = k.strip_prefix("codex-") {
                 format!("Codex · 账号 {n}")
             } else if k.starts_with("Codex:") {
                 format!(
@@ -1261,7 +1609,15 @@ impl Canvas {
             600,
             self.blue,
             true,
-            &format!("{} · {}", r.0, r.display(&p.aliases)),
+            &format!(
+                "{} · {}",
+                r.0,
+                if p.prefs.private {
+                    format!("账号 {:02}", i + 1)
+                } else {
+                    r.display(&p.aliases)
+                }
+            ),
         );
         self.label(
             50,
@@ -1334,7 +1690,9 @@ impl Canvas {
         } else {
             match p.page {
                 Page::General => "更改自动保存",
-                Page::Accounts => "点击名称编辑备注，使用箭头排序",
+                Page::Accounts if p.prefs.private => "隐私模式 · 点击左侧图标查看凭据与刷新",
+                Page::Accounts => "点击左侧图标查看凭据与刷新，点名称改备注",
+                Page::Health(_) => "到期时间仅供参考，重新授权请返回账号管理",
                 Page::Add => "未安装客户端时可先查看官方安装指引",
                 _ => "",
             }
@@ -1377,7 +1735,7 @@ impl Canvas {
                     13,
                 );
             }
-            Page::Add | Page::Hidden => self.button(
+            Page::Health(_) | Page::Add | Page::Hidden => self.button(
                 Area(385, 461, 99, 36),
                 Action::Page(Page::Accounts),
                 "返回",
@@ -1439,6 +1797,8 @@ unsafe fn draw(h: HWND, p: &mut Panel) {
     c.header(p);
     match p.page {
         Page::General => c.general(p),
+        Page::Smart => c.smart(p),
+        Page::Health(i) => c.health(p, i),
         Page::Accounts => c.accounts(p),
         Page::Alias => c.editor(),
         Page::Add => c.add(p),

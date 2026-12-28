@@ -168,7 +168,7 @@ pub fn signed_ag(i: usize) -> bool {
         .and_then(|c| run(c, &["login", "--status"], 12))
         .is_some()
 }
-fn claude_dir(i: usize) -> PathBuf {
+pub fn claude_dir(i: usize) -> PathBuf {
     if i > 0 {
         return data::root().join(format!("claude{i}"));
     }
@@ -224,7 +224,7 @@ fn cursor_status() -> bool {
         .and_then(|cmd| run(cmd, &["status"], 10))
         .is_some_and(|bytes| parse_status(&String::from_utf8_lossy(&bytes)))
 }
-fn gemini_home() -> PathBuf {
+pub fn gemini_home() -> PathBuf {
     env::var_os("GEMINI_CLI_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -255,7 +255,7 @@ fn linked_row(p: usize, i: usize, label: &str, value: &Value) -> Row {
     }
     row
 }
-fn read_link(p: usize, i: usize) -> Option<Row> {
+pub fn read_link(p: usize, i: usize) -> Option<Row> {
     match p {
         2 => {
             let status = claude_status(i)?;
@@ -312,24 +312,19 @@ fn advanced(settings: &Value, p: usize) -> bool {
         .flatten()
         .any(|a| a["enabled"] == true && a["provider"] == PROVIDERS[p])
 }
-pub fn detect_extras(settings: &Value, prefs: &Prefs) -> Vec<Row> {
-    let mut rows = Vec::new();
+pub fn links(settings: &Value, prefs: &Prefs) -> Vec<(usize, usize)> {
+    let mut indices = vec![];
     for p in 2..=5 {
         if !advanced(settings, p) && !prefs.removed.contains(&source(p, 0)) {
-            if let Some(row) = read_link(p, 0) {
-                rows.push(row)
-            }
+            indices.push((p, 0))
         }
     }
     for i in 1..=20 {
-        if !claude_dir(i).join("connected").is_file() || prefs.removed.contains(&source(2, i)) {
-            continue;
-        }
-        if let Some(row) = read_link(2, i) {
-            rows.push(row)
+        if claude_dir(i).join("connected").is_file() && !prefs.removed.contains(&source(2, i)) {
+            indices.push((2, i))
         }
     }
-    rows
+    indices
 }
 pub fn sign_in(mut c: Command, args: &[&str]) -> bool {
     let Ok(mut child) = c.args(args).creation_flags(0x10).spawn() else {

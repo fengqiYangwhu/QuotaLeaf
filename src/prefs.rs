@@ -7,6 +7,10 @@ use windows_sys::Win32::System::Registry::*;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     pub interval: u32,
+    pub adaptive: bool,
+    pub private: bool,
+    pub updates: bool,
+    pub rates: Value,
     pub low: bool,
     pub recovered: bool,
     pub ring: usize,
@@ -14,7 +18,7 @@ pub struct Prefs {
     pub removed: Vec<String>,
 }
 impl Prefs {
-    fn parse(v: &Value) -> Self {
+    pub fn parse(v: &Value) -> Self {
         let strings = |name: &str| {
             v[name]
                 .as_array()
@@ -24,6 +28,14 @@ impl Prefs {
                 .collect::<Vec<_>>()
         };
         Self {
+            adaptive: v["adaptive"] != false,
+            private: v["private"] == true,
+            updates: v["updates"] == true,
+            rates: if v["rates"].is_object() {
+                v["rates"].clone()
+            } else {
+                json!({})
+            },
             interval: match v["interval"].as_u64() {
                 Some(n @ (1 | 5 | 15 | 30 | 60)) => n as u32,
                 _ => 5,
@@ -43,7 +55,7 @@ impl Prefs {
         Self::parse(&data::read(data::root().join("preferences.json")))
     }
     pub fn save(&self) -> local::Outcome<()> {
-        let value = json!({"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
+        let value = json!({"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
         local::write_atomic(
             &data::root().join("preferences.json"),
             &serde_json::to_vec_pretty(&value).unwrap(),
@@ -62,10 +74,13 @@ impl Prefs {
         }
     }
     pub fn tray_value(&self, rows: &[Row], active: &str, now: i64) -> Option<(usize, i32)> {
-        if self.ring > 1 || active.is_empty() {
+        if self.private || self.ring > 1 || active.is_empty() {
             return None;
         }
         let row = rows.iter().find(|r| r.0 == "Codex" && r.4 == active)?;
+        if row.7[self.ring] > 0 {
+            return None;
+        }
         let m = row.2[self.ring].as_ref()?;
         if m.1 > 0 && m.1 <= now {
             return None;
@@ -197,6 +212,9 @@ impl Alerts {
                 ""
             };
             for j in 0..2 {
+                if r.7[j] > 0 {
+                    continue;
+                }
                 let Some(m) = &r.2[j] else { continue };
                 let Some(reset) =
                     self.advance(&format!("{}:{pool}:{}", r.4, r.3[j]), m, data::now())
@@ -262,7 +280,7 @@ impl State {
             return;
         }
         let messages = self.alerts.observe(&self.rows, &self.prefs, &self.aliases);
-        if messages.is_empty() {
+        if self.prefs.private || messages.is_empty() {
             return;
         }
         let mut n = self.tray;
@@ -296,6 +314,21 @@ mod tests {
         assert_eq!(a.advance("a", &Meter(96., 200), 101), Some(true));
         assert_eq!(a.advance("a", &Meter(96., 200), 102), None);
         assert_eq!(a.advance("a", &Meter(9., 200), 110), Some(false));
+    }
+    #[test]
+    fn privacy_and_legacy_defaults() {
+        let rows = data::demo();
+        let old = Prefs::parse(&json!({"interval":15}));
+        assert!(old.adaptive && !old.private && !old.updates);
+        let p = Prefs::parse(&json!({"private":true,"rates":{"id":5}}));
+        assert_eq!(p.rates["id"], 5);
+        assert!(p.tray_value(&rows, &rows[0].4, data::now()).is_none());
+        let mut a = Alerts { seen: json!({}) };
+        let mut row = rows[0].clone();
+        row.7 = [1, 1];
+        row.2[0] = Some(Meter(1., 0));
+        assert!(a.observe(&[row], &old, &Value::Null).is_empty());
+        assert_eq!(a.seen, json!({}));
     }
     #[test]
     fn order_preserves_login_slots() {

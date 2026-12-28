@@ -2,7 +2,7 @@
 
 Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
-[下载 v0.5.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.5.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
+[下载 v0.6.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.6.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
 
 <img src="preview/tray.png" width="394" alt="浅色托盘弹窗，使用合成示例数据">
 
@@ -31,6 +31,18 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 组件不读取浏览器 Cookie 库，不接收网站密码。仅在网页上登录、只登录了桌面 IDE 或使用了非标准客户端时，可能无法识别。识别到登录也可能没有可读的额度，面板会保留状态并用横线表示缺失读数。不会把缺失数据当成 0%。
 
 右键「高级配置文件」可打开 %LOCALAPPDATA%\\QuotaLeaf\\accounts.json。codex 是扫描的独立账号位置上限（0–20），不包含当前本机登录。antigravity 控制是否查询 agy。已有手动高级来源时，会跳过同服务的默认本机来源。
+
+## 刷新、凭据与隐私
+
+<img src="preview/smart.png" width="48%" alt="高级设置"> <img src="preview/health.png" width="48%" alt="模拟账号的授权和刷新详情">
+
+- **只刷一个账号** 在托盘弹窗里点击对应行的任一额度圆环或数字。一个账号有多个模型池时会一起更新。底部「刷新」仍会刷新全部。每次最多同时运行四个查询，完成一个就显示一个。
+- **凭据健康** 打开「设置 → 账号管理」，点击左侧彩色图标。这里可以查看查询结果、授权类型、上次成功、连续失败和下次刷新。部分客户端提供访问令牌到期时间，显示值仅供参考，不能代表订阅到期日或保证可续期。必要时返回账号管理重新授权。没有明确过期信息时，查询失败不会被当成凭据失效。
+- **独立间隔** 详情页可固定为 1、5、15、30 或 60 分钟，优先于自适应策略。「跟随」使用常规设置的全局间隔。间隔从单次查询完成后计算，每 15 秒检查到期任务，不会每 15 秒请求服务。
+- **自适应刷新** 默认开启。剩余非零且低于 15% 时约每分钟查询，重置或令牌到期后提前复查。连续失败时逐步延长至最长 60 分钟。权限受限、授权过期或限流时至少等待 15 分钟。可在「高级」关闭。
+- **断网保留** 每个额度窗口单独保留上次有效值。灰色数字下标有「缓存」和数据年龄，过了重置点也仅作历史参考。缓存不会触发提醒或用作托盘圆环。usage.dpapi 使用 Windows 当前用户的 DPAPI 保护，包含来源标识、显示标签、历史读数和时间，不含访问令牌或刷新令牌。退出程序后删除此文件可清空缓存。除 Codex 外部分服务按客户端位置区分，外部换号后请重新检测，留意缓存可能属于该位置的上一个账号。
+- **隐私模式** 在托盘右键或「高级」开启。隐藏别名、模型、托盘额度图标和新提醒，面板内仍可查看服务、编号、额度和重置时间。不会遮盖系统已有通知或第三方客户端窗口。
+- **GitHub 更新** 默认关闭。在「高级」开启后启动时和持续运行每 24 小时检查 GitHub Releases 最新稳定版。也可手动检查、再点击安装。只下载本仓库对应版本的 QuotaLeaf.exe，核对大小和 GitHub 提供的 SHA-256 后安装，保留同目录 .bak 备份，退出并重新启动后生效。需要程序目录可写。校验用于确认文件完整性，当前版本没有独立的代码签名。请仅使用信任的发布来源。
 
 ## 设置与账号管理
 
@@ -74,7 +86,7 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 ## 隐私与性能
 
 - 登录配置位于 %LOCALAPPDATA%\\QuotaLeaf。Codex 的标准 auth.json 包含敏感数据，请保护账号目录，不要上传。组件不会上传统计数据或调用切号器。核对模型使用 Windows 自带 SQLite 只读查询模型字段，不读取消息正文。
-- v0.5.0 已在隔离环境用模拟登录测试初次检测、添加、取消、重复账号、移除和切换。真实环境验证了 Codex 和 Antigravity 额度读取、Claude Code 登录状态。没有使用真实账号逐家执行网页登录和切号。Windows 客户端路径和不同服务的登录能力可能随版本变更。
+- 过往版本已在隔离环境用模拟登录测试初次检测、添加、取消、重复账号、移除和切换。v0.6.0 另用隔离模拟账号验证了独立刷新、离线重启和恢复。真实环境验证了 Codex 和 Antigravity 额度读取、Claude Code 登录状态。没有使用真实账号逐家执行网页登录和切号。Windows 客户端路径和不同服务的登录能力可能随版本变更。
 - Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板。旧版 C# 源码仅供查阅，不参与 Rust 构建。
 
 交互参考 [CodexBar](https://github.com/steipete/CodexBar)、[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools)、[CC Switch](https://github.com/farion1231/cc-switch)。仅在用户操作时切换本地账号，不做自动路由。

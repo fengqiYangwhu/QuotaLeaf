@@ -3,8 +3,10 @@ mod connect;
 mod data;
 mod dialog;
 mod local;
+mod monitor;
 mod panels;
 mod prefs;
+mod update;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -16,6 +18,7 @@ enum Hit {
     Refresh,
     Menu,
     Next,
+    One(usize),
     Alias(usize),
     Switch(usize),
 }
@@ -46,8 +49,10 @@ fn wide(s: &str) -> Vec<u16> {
 const TRAY: u32 = WM_APP + 1;
 const DONE: u32 = WM_APP + 2;
 const LOGGED: u32 = WM_APP + 3;
-static RESULT: Mutex<Option<Vec<data::Row>>> = Mutex::new(None);
+static RESULT: Mutex<std::collections::VecDeque<(String, Vec<data::Row>, i64)>> =
+    Mutex::new(std::collections::VecDeque::new());
 struct State {
+    monitor: monitor::Monitor,
     rows: Vec<data::Row>,
     dpi: i32,
     pinned: bool,
@@ -115,7 +120,10 @@ impl State {
         if r.0 == "QuotaLeaf" {
             return Hit::Menu;
         }
-        if x < (if r.0 == "Codex" { 123 } else { 181 }) && !r.4.is_empty() {
+        if x >= 184 {
+            return Hit::One(idx);
+        }
+        if !self.prefs.private && x < (if r.0 == "Codex" { 123 } else { 181 }) && !r.4.is_empty() {
             return Hit::Alias(idx);
         }
         if (124..184).contains(&x)
@@ -197,6 +205,19 @@ impl State {
                     0,
                 );
             }
+            Hit::One(i) => {
+                let id = self.rows[i].4.clone();
+                if self.demo {
+                    self.notify(h, "演示模式 · 单账号刷新")
+                } else if self.monitor.pending(&id) {
+                    self.notify(h, "该账号正在刷新")
+                } else if self.job.is_some() {
+                    self.notify(h, "请等待账号操作完成")
+                } else {
+                    self.notify(h, "正在刷新此账号…");
+                    self.schedule(h, Some(&id), false)
+                }
+            }
             Hit::Alias(i) => {
                 PostMessageW(h, EDIT, i, 0);
             }
@@ -226,14 +247,7 @@ impl State {
         if self.busy || self.demo {
             return;
         }
-        self.busy = true;
-        InvalidateRect(h, null(), 0);
-        let handle = h as usize;
-        thread::spawn(move || {
-            let rows = data::load();
-            *RESULT.lock().unwrap() = Some(rows);
-            PostMessageW(handle as HWND, DONE, 0, 0);
-        });
+        self.schedule(h, None, false);
     }
     unsafe fn place(&mut self, h: HWND) {
         let m = MonitorFromPoint(self.anchor, MONITOR_DEFAULTTONEAREST);
@@ -294,6 +308,15 @@ impl State {
             AppendMenuW(m, MF_STRING, id, wide(t).as_ptr());
         };
         add(1, "立即刷新");
+        add(
+            32,
+            if self.prefs.private {
+                "关闭隐私模式"
+            } else {
+                "开启隐私模式"
+            },
+        );
+        add(33, "刷新、隐私与更新…");
         add(9, "设置与账号管理");
         add(2, "高级配置文件");
         add(31, "添加账号…");
@@ -310,10 +333,14 @@ impl State {
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         for r in self.rows.iter().filter(|r| r.0 == "Codex" && r.6 > 0) {
             let i = r.6;
-            let label = self.aliases[&r.4]
-                .as_str()
-                .unwrap_or(&r.1)
-                .replace("&", "&&");
+            let label = if self.prefs.private {
+                "隐私模式".into()
+            } else {
+                self.aliases[&r.4]
+                    .as_str()
+                    .unwrap_or(&r.1)
+                    .replace("&", "&&")
+            };
             add(
                 10 + i,
                 &format!(
@@ -339,6 +366,31 @@ impl State {
         self.command(h, id)
     }
     unsafe fn command(&mut self, h: HWND, id: i32) {
+        if id == 32 {
+            if self.modal || self.job.is_some() {
+                return;
+            }
+            self.prefs.private = !self.prefs.private;
+            if !self.demo && self.prefs.save().is_err() {
+                self.prefs.private = !self.prefs.private;
+                self.notify(h, "设置保存失败");
+                return;
+            }
+            self.update_icon(true);
+            self.notify(
+                h,
+                if self.prefs.private {
+                    "隐私模式已开启"
+                } else {
+                    "隐私模式已关闭"
+                },
+            );
+            return;
+        }
+        if id == 33 {
+            PostMessageW(h, OPEN_MENU, 3, 0);
+            return;
+        }
         if id == 31 {
             PostMessageW(h, OPEN_MENU, 2, 0);
             return;
@@ -549,7 +601,22 @@ impl State {
                 WM_RBUTTONUP => self.menu(h),
                 _ => {}
             },
-            WM_TIMER if w == 1 => self.refresh(h),
+            WM_TIMER if w == 1 => {
+                let now = data::now();
+                if self.job.is_none()
+                    && (now - self.monitor.scan >= self.prefs.interval as i64 * 60
+                        || self
+                            .monitor
+                            .health
+                            .iter()
+                            .any(|(k, v)| v.next <= now && !self.monitor.pending(k)))
+                {
+                    self.schedule(h, None, true)
+                }
+                if self.prefs.updates && !self.modal {
+                    update::check(false, true);
+                }
+            }
             WM_TIMER if w == 2 => {
                 if self.last_scan.elapsed().as_secs() >= 5 && !self.demo {
                     let prev = (self.active.clone(), self.model.clone());
@@ -593,17 +660,19 @@ impl State {
             WM_MOUSEWHEEL => self.scroll(h, (w >> 16) as i16 > 0),
             WM_CONTEXTMENU => self.menu(h),
             DONE => {
-                if let Some(rows) = RESULT.lock().unwrap().take() {
-                    self.rows = rows;
-                    self.prefs.sort(&mut self.rows);
-                }
-                self.offset = self.offset.min(self.rows.len() - self.visible());
-                self.down = Hit::None;
-                self.hovered = Hit::None;
-                self.busy = false;
-                self.scan();
-                self.update_icon(false);
+                self.accept(h);
                 self.alerts();
+                if self.busy {
+                    return Some(0);
+                }
+                self.scan();
+                if self.monitor.failed_save {
+                    self.notify(h, "仅内存缓存 · 本地保存失败")
+                } else if self.rows.iter().any(|r| r.7 != [0; 2]) {
+                    self.notify(h, "灰色读数为上次有效值")
+                } else if self.notice == "正在刷新此账号…" {
+                    self.notice.clear()
+                }
                 if self.notice.is_empty() {
                     let fails = self
                         .rows
@@ -685,9 +754,19 @@ impl State {
             WM_PAINT => paint::draw(h, self),
             WM_ERASEBKGND => return Some(1),
             WM_CLOSE => {
+                if self.modal {
+                    return Some(0);
+                }
+                if !self.demo && update::installing() {
+                    self.notify(h, "正在安装，稍后再退出");
+                    return Some(0);
+                }
                 if self.job.is_some() {
                     self.notify(h, "请等待账号操作结束后退出");
                     return Some(0);
+                }
+                if self.busy && !self.demo {
+                    self.monitor.save()
                 }
                 Shell_NotifyIconW(NIM_DELETE, &self.tray);
                 DestroyIcon(self.tray.hIcon);
@@ -725,6 +804,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 return None;
             }
             let item = if m == EDIT {
+                if state.prefs.private {
+                    return None;
+                }
                 let r = state.rows.get(w)?;
                 (
                     r.0.clone(),
@@ -846,6 +928,11 @@ fn main() {
         }
         let first_run = !demo && !data::root().join("accounts.json").exists();
         let mut state = State {
+            monitor: if demo {
+                Default::default()
+            } else {
+                monitor::Monitor::load()
+            },
             rows: if demo {
                 data::demo()
             } else {
@@ -857,6 +944,7 @@ fn main() {
                     String::new(),
                     false,
                     0,
+                    [0; 2],
                 )]
             },
             dpi: 96,
@@ -910,7 +998,10 @@ fn main() {
             state.update_icon(false);
         } else {
             state.refresh(h);
-            SetTimer(h, 1, state.prefs.interval * 60000, None);
+            SetTimer(h, 1, 15000, None);
+            if state.prefs.updates {
+                update::check(false, true);
+            }
             SetTimer(h, 5, 30000, None);
         }
         STATE.with(|s| *s.borrow_mut() = Some(state));

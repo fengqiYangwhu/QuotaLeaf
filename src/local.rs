@@ -93,7 +93,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Outcome<()> {
     }
     Ok(())
 }
-fn protect(input: &[u8], encrypt: bool) -> Outcome<Vec<u8>> {
+pub fn protect(input: &[u8], encrypt: bool) -> Outcome<Vec<u8>> {
     unsafe {
         let blob = CRYPT_INTEGER_BLOB {
             cbData: input.len() as u32,
@@ -195,7 +195,7 @@ pub fn switch(i: usize, expected: &str, after: &str) -> Outcome<()> {
         return Err("账号已变化，请刷新");
     }
     let limits = data::query(i).ok_or("目标授权不可用，请重新授权")?;
-    let _guard = data::PROFILE_IO.lock().map_err(|_| "账号正在更新")?;
+    let _guard = data::PROFILE_IO.write().map_err(|_| "账号正在更新")?;
     if !limits.is_object() {
         return Err("无法验证目标，请重新授权");
     }
@@ -268,11 +268,14 @@ pub fn restore(expected: &str) -> Outcome<()> {
 }
 // A CLI refresh can rotate a profile access token. Only update our own projection.
 pub fn mirror(i: usize) {
-    let Ok(_guard) = data::PROFILE_IO.lock() else {
-        return;
-    };
     let state = data::read(data::root().join("projection.json"));
     if state["slot"].as_u64() != Some(i as u64) {
+        return;
+    }
+    let Ok(_guard) = data::PROFILE_IO.write() else {
+        return;
+    };
+    if data::read(data::root().join("projection.json")) != state {
         return;
     }
     let auth = data::read(slot(i));
@@ -311,7 +314,7 @@ pub fn import(i: usize, source: &Path) -> Outcome<&'static str> {
     Ok("已导入本地账号")
 }
 pub fn install(i: usize, source: &Path, expected: &str) -> Outcome<()> {
-    let _guard = data::PROFILE_IO.lock().map_err(|_| "授权文件正在更新")?;
+    let _guard = data::PROFILE_IO.write().map_err(|_| "授权文件正在更新")?;
     let v = data::read(source.to_owned());
     save_profile(i, v, expected)
 }
