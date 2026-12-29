@@ -7,6 +7,7 @@ mod monitor;
 mod panels;
 mod prefs;
 mod update;
+mod widget;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -52,6 +53,7 @@ const LOGGED: u32 = WM_APP + 3;
 static RESULT: Mutex<std::collections::VecDeque<(String, Vec<data::Row>, i64)>> =
     Mutex::new(std::collections::VecDeque::new());
 struct State {
+    widget: widget::Bar,
     monitor: monitor::Monitor,
     rows: Vec<data::Row>,
     dpi: i32,
@@ -80,9 +82,7 @@ struct State {
     login_complete: bool,
     prefs: prefs::Prefs,
     alerts: prefs::Alerts,
-    second_icon: HICON,
-    icons: [Option<prefs::Ring>; 2],
-    focus_icon: usize,
+    ring_value: Option<(usize, i32)>,
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 impl State {
@@ -296,9 +296,9 @@ impl State {
         InvalidateRect(h, null(), 0);
     }
     unsafe fn close(&mut self, h: HWND) {
-        self.focus_icon = 0;
         self.hovered = Hit::None;
         self.down = Hit::None;
+        self.widget.focus = None;
         self.shown = false;
         self.pinned = false;
         KillTimer(h, 2);
@@ -311,6 +311,7 @@ impl State {
             AppendMenuW(m, MF_STRING, id, wide(t).as_ptr());
         };
         add(1, "立即刷新");
+        add(34, "任务栏小组件…");
         add(
             32,
             if self.prefs.private {
@@ -388,6 +389,10 @@ impl State {
                     "隐私模式已关闭"
                 },
             );
+            return;
+        }
+        if id == 34 {
+            PostMessageW(h, OPEN_MENU, 4, 0);
             return;
         }
         if id == 33 {
@@ -519,12 +524,15 @@ impl State {
     }
     unsafe fn dispatch(&mut self, h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
         match msg {
+            WM_TIMER if w == 7 => self.sync_widget(false),
             WM_TIMER if w == 5 => {
                 if !self.demo {
                     let next = local::active();
                     if next != self.active {
                         self.active = next;
                         InvalidateRect(h, null(), 0);
+                    } else if self.prefs.widget {
+                        return Some(0);
                     }
                     self.update_icon(false);
                 }
@@ -577,29 +585,27 @@ impl State {
                 InvalidateRect(h, null(), 0);
             }
 
-            TRAY if w == 1 || (w == 2 && !self.second_icon.is_null()) => match l as u32 {
-                WM_MOUSEMOVE if !self.shown || (!self.pinned && self.focus_icon != w) => {
+            WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_THEMECHANGED => {
+                self.sync_widget(true);
+                InvalidateRect(h, null(), 0);
+            }
+            TRAY if w == 1 && !self.modal => match l as u32 {
+                WM_MOUSEMOVE if !self.shown => {
                     let mut id: NOTIFYICONIDENTIFIER = zeroed();
                     id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
                     id.hWnd = h;
-                    id.uID = w as u32;
+                    id.uID = 1;
                     let mut rect = zeroed();
-                    let mut pt = zeroed();
-                    GetCursorPos(&mut pt);
-                    // S_FALSE supplies the overflow chevron rather than the
-                    // actual icon rect. The tray callback identifies the icon.
+                    GetCursorPos(&mut self.anchor);
                     let hit = Shell_NotifyIconGetRect(&id, &mut rect);
-                    if self.demo || hit == 1 || (hit == 0 && PtInRect(&rect, pt) != 0) {
-                        self.anchor = pt;
-                        self.focus_account(w);
+                    if self.demo || hit == 1 || (hit == 0 && PtInRect(&rect, self.anchor) != 0) {
                         self.place(h)
                     }
                 }
                 WM_LBUTTONUP => {
-                    if self.pinned && self.focus_icon == w {
+                    if self.pinned {
                         self.close(h)
                     } else {
-                        self.focus_account(w);
                         self.pinned = true;
                         GetCursorPos(&mut self.anchor);
                         self.place(h);
@@ -628,7 +634,9 @@ impl State {
                 if self.last_scan.elapsed().as_secs() >= 5 && !self.demo {
                     let prev = (self.active.clone(), self.model.clone());
                     self.scan();
-                    self.update_icon(false);
+                    if prev.0 != self.active || !self.prefs.widget {
+                        self.update_icon(false);
+                    }
                     if prev.0 != self.active || prev.1 != self.model {
                         InvalidateRect(h, null(), 0);
                     }
@@ -641,7 +649,7 @@ impl State {
                 let mut r = zeroed();
                 GetWindowRect(h, &mut r);
                 let near = (pt.x - self.anchor.x).abs() < 18 && (pt.y - self.anchor.y).abs() < 18;
-                if near || PtInRect(&r, pt) != 0 {
+                if near || self.widget.contains(pt) || PtInRect(&r, pt) != 0 {
                     self.leave = None
                 } else if self
                     .leave
@@ -775,18 +783,16 @@ impl State {
                 if self.busy && !self.demo {
                     self.monitor.save()
                 }
-                self.remove_second();
+                if !self.widget.h.is_null() {
+                    DestroyWindow(self.widget.h);
+                }
                 Shell_NotifyIconW(NIM_DELETE, &self.tray);
                 DestroyIcon(self.tray.hIcon);
                 PostQuitMessage(0);
             }
             m if m == self.restart => {
                 Shell_NotifyIconW(NIM_ADD, &self.tray);
-                if !self.second_icon.is_null() {
-                    DestroyIcon(self.second_icon);
-                    self.second_icon = null_mut();
-                }
-                self.update_icon(true);
+                self.sync_widget(true);
             }
             _ => return None,
         }
@@ -855,6 +861,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                         state.notify(h, "别名已保存")
                     }
                 }
+                state.sync_widget(true);
                 if let Some(p) = file {
                     state.pending_login = Some(0);
                     state.login_complete = false;
@@ -935,12 +942,13 @@ fn main() {
         tray.uID = 1;
         tray.uFlags = NIF_ICON | NIF_MESSAGE;
         tray.uCallbackMessage = TRAY;
-        tray.hIcon = paint::icon(None, 0, false);
+        tray.hIcon = paint::icon(None);
         if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
             return;
         }
         let first_run = !demo && !data::root().join("accounts.json").exists();
         let mut state = State {
+            widget: widget::Bar::new(),
             monitor: if demo {
                 Default::default()
             } else {
@@ -997,9 +1005,7 @@ fn main() {
             login_complete: false,
             prefs: prefs::Prefs::load(),
             alerts: prefs::Alerts::load(),
-            icons: [None, None],
-            second_icon: null_mut(),
-            focus_icon: 0,
+            ring_value: None,
         };
         if demo {
             state.anchor = POINT {

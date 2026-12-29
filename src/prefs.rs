@@ -14,7 +14,10 @@ pub struct Prefs {
     pub low: bool,
     pub recovered: bool,
     pub ring: usize,
-    pub dual: bool,
+    pub widget: bool,
+    pub style: usize,
+    pub selection: Vec<String>,
+    pub shift: i32,
     pub order: Vec<String>,
     pub removed: Vec<String>,
 }
@@ -29,8 +32,11 @@ impl Prefs {
                 .collect::<Vec<_>>()
         };
         Self {
+            widget: v["widget"].as_bool().unwrap_or(v["dual"] == true),
+            style: v["style"].as_u64().filter(|x| *x < 6).unwrap_or(1) as usize,
+            selection: strings("selection"),
+            shift: v["shift"].as_i64().unwrap_or(0).clamp(0, 8000) as i32,
             adaptive: v["adaptive"] != false,
-            dual: v["dual"] != false,
             private: v["private"] == true,
             updates: v["updates"] == true,
             rates: if v["rates"].is_object() {
@@ -57,7 +63,7 @@ impl Prefs {
         Self::parse(&data::read(data::root().join("preferences.json")))
     }
     pub fn save(&self) -> local::Outcome<()> {
-        let value = json!({"dual":self.dual,"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
+        let value = json!({"widget":self.widget,"style":self.style,"selection":self.selection,"shift":self.shift,"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
         local::write_atomic(
             &data::root().join("preferences.json"),
             &serde_json::to_vec_pretty(&value).unwrap(),
@@ -257,106 +263,29 @@ fn put(dst: &mut [u16], s: &str) {
         dst[n - 1] = 0
     }
 }
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Ring {
-    pub row: Option<usize>,
-    pub number: usize,
-    pub left: Option<i32>,
-    pub current: bool,
-}
-
-impl Prefs {
-    fn rings(&self, rows: &[Row], active: &str, now: i64) -> [Option<Ring>; 2] {
-        let single = || {
-            [
-                Some(Ring {
-                    row: None,
-                    number: 0,
-                    left: self.tray_value(rows, active, now).map(|x| x.1),
-                    current: false,
-                }),
-                None,
-            ]
-        };
-        if self.private || !self.dual || self.ring > 1 {
-            return single();
-        }
-        let mut codex = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.0 == "Codex" && !r.4.is_empty());
-        let Some((a, one)) = codex.next() else {
-            return single();
-        };
-        let Some((b, two)) = codex.find(|(_, r)| r.4 != one.4) else {
-            return single();
-        };
-        let spec = |row: usize, r: &Row, number| {
-            Some(Ring {
-                row: Some(row),
-                number,
-                current: r.4 == active,
-                left: self.tray_value(rows, &r.4, now).map(|x| x.1),
-            })
-        };
-        [spec(a, one, 1), spec(b, two, 2)]
-    }
-}
-
 impl State {
-    pub fn focus_account(&mut self, w: usize) {
-        self.focus_icon = w;
-        if let Some(i) = self.icons[w - 1].and_then(|x| x.row) {
-            self.offset = i.saturating_sub(self.visible().saturating_sub(1));
-        }
-        self.hovered = Hit::None;
-        self.down = Hit::None;
-    }
-    pub unsafe fn remove_second(&mut self) {
-        if !self.second_icon.is_null() {
-            let mut n = self.tray;
-            n.uID = 2;
-            Shell_NotifyIconW(NIM_DELETE, &n);
-            DestroyIcon(self.second_icon);
-            self.second_icon = null_mut();
-        }
-        self.icons[1] = None;
-        if self.focus_icon == 2 {
-            self.focus_icon = 1
-        }
-    }
     pub unsafe fn update_icon(&mut self, force: bool) {
-        let specs = self.prefs.rings(&self.rows, &self.active, data::now());
-        if specs[1].is_none() {
-            self.remove_second()
+        self.sync_widget(true);
+        let value = if self.prefs.widget {
+            None
+        } else {
+            self.prefs.tray_value(&self.rows, &self.active, data::now())
+        };
+        if !force && self.ring_value == value {
+            return;
         }
-        for (index, spec) in specs.into_iter().enumerate() {
-            let Some(r) = spec else { continue };
-            let second = index == 1;
-            let add = second && self.second_icon.is_null();
-            if !force && !add && self.icons[index] == spec {
-                continue;
-            }
-            let icon = paint::icon(r.left, r.number, r.current);
-            if icon.is_null() {
-                continue;
-            }
-            let mut n = self.tray;
-            n.uID = index as u32 + 1;
-            n.hIcon = icon;
-            if Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &n) != 0 {
-                let old = if second {
-                    std::mem::replace(&mut self.second_icon, icon)
-                } else {
-                    std::mem::replace(&mut self.tray.hIcon, icon)
-                };
-                self.icons[index] = spec;
-                if !old.is_null() {
-                    DestroyIcon(old);
-                }
-            } else {
-                DestroyIcon(icon);
-            }
+        let icon = paint::icon(value.map(|(_, p)| p));
+        if icon.is_null() {
+            return;
+        }
+        let old = self.tray.hIcon;
+        self.tray.hIcon = icon;
+        if Shell_NotifyIconW(NIM_MODIFY, &self.tray) != 0 {
+            self.ring_value = value;
+            DestroyIcon(old);
+        } else {
+            self.tray.hIcon = old;
+            DestroyIcon(icon);
         }
     }
     pub unsafe fn alerts(&mut self) {
@@ -413,44 +342,6 @@ mod tests {
         row.2[0] = Some(Meter(1., 0));
         assert!(a.observe(&[row], &old, &Value::Null).is_empty());
         assert_eq!(a.seen, json!({}));
-    }
-    #[test]
-    fn dual_tracks_order_and_active_independently() {
-        let mut rows = data::demo();
-        let mut p = Prefs::parse(&json!({}));
-        let active = rows[0].4.clone();
-        let a = p.rings(&rows, &active, data::now());
-        let b = p.rings(&rows, &rows[1].4, data::now());
-        assert_eq!(a[0].unwrap().left, Some(82));
-        assert_eq!(a[1].unwrap().left, Some(12));
-        assert!(a[0].unwrap().current && b[1].unwrap().current);
-        assert_eq!(a[0].unwrap().left, b[0].unwrap().left);
-        rows.swap(0, 1);
-        rows.insert(0, rows[3].clone());
-        p.ring = 1;
-        let c = p.rings(&rows, &active, data::now());
-        assert_eq!(c[0].unwrap().row, Some(1));
-        assert_eq!(c[0].unwrap().left, Some(88));
-        assert_eq!(c[1].unwrap().left, Some(55));
-        rows[1].7[1] = 1;
-        assert_eq!(p.rings(&rows, &active, data::now())[0].unwrap().left, None);
-        rows[1].7[1] = 0;
-        rows[1].2[1] = Some(Meter(50., 1));
-        assert_eq!(p.rings(&rows, &active, data::now())[0].unwrap().left, None);
-        p.private = true;
-        let hidden = p.rings(&rows, &active, data::now());
-        assert!(hidden[1].is_none() && hidden[0].unwrap().left.is_none());
-        p.private = false;
-        p.ring = 2;
-        assert!(p.rings(&rows, &active, data::now())[1].is_none());
-        p.ring = 0;
-        p.dual = false;
-        assert_eq!(
-            p.rings(&rows, &active, data::now())[0].unwrap().left,
-            Some(82)
-        );
-        p.dual = true;
-        assert!(p.rings(&rows[2..], &active, data::now())[1].is_none());
     }
     #[test]
     fn order_preserves_login_slots() {

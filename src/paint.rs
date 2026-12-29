@@ -44,7 +44,7 @@ unsafe fn ring(dc: HDC, cx: i32, cy: i32, r: i32, f: f64, col: u32, track: u32, 
         }
     }
 }
-pub unsafe fn icon(value: Option<i32>, number: usize, current: bool) -> HICON {
+pub unsafe fn icon(value: Option<i32>) -> HICON {
     let mut bits = [0u8; 4096];
     let mask = [0u8; 128];
     for y in 0..32 {
@@ -55,32 +55,16 @@ pub unsafe fn icon(value: Option<i32>, number: usize, current: bool) -> HICON {
             let i = (y * 32 + x) * 4;
             let angle = a.atan2(-b).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
             let alpha = (3.3 - (d - 11.6).abs()).clamp(0., 1.);
-            let accent = if number == 2 { 0x9875ff } else { 0x10c294 };
-            let dot = current && (a - 10.).hypot(b - 10.) <= 4.;
-            let digit = number > 0
-                && (10..22).contains(&x)
-                && (9..23).contains(&y)
-                && [
-                    [0b010, 0b110, 0b010, 0b010, 0b111],
-                    [0b111, 0b001, 0b111, 0b100, 0b111],
-                ][number - 1][(y - 9) * 5 / 14]
-                    & (4 >> ((x - 10) / 4))
-                    != 0;
             let hue = match value {
-                _ if dot => 0x2699ff,
-                Some(0..=9) if digit => 0xff644c,
-                Some(10..=24) if digit => 0xfba52b,
-                Some(_) if digit => accent,
-                None if number > 0 => 0x8391a5,
                 Some(p) if angle >= p as f64 / 100. => 0x8391a5,
                 Some(0..=9) => 0xff644c,
                 Some(10..=24) => 0xfba52b,
-                Some(_) => accent,
+                Some(_) => 0x10c294,
                 None if a > 0. && b < 0. => 0x76c4ff,
                 None => 0x1dd5b3,
             };
             let intensity = if hue == 0x8391a5 { 0.58 } else { 1. };
-            let opacity = if digit || dot || (number == 0 && d < 3.0 && value.is_none()) {
+            let opacity = if d < 3.0 && value.is_none() {
                 1.
             } else {
                 alpha * intensity
@@ -92,25 +76,6 @@ pub unsafe fn icon(value: Option<i32>, number: usize, current: bool) -> HICON {
         }
     }
     CreateIcon(null_mut(), 32, 32, 1, 32, mask.as_ptr(), bits.as_ptr())
-}
-#[test]
-fn tray_icons_render_upright() {
-    unsafe {
-        let dc = CreateCompatibleDC(null_mut());
-        let bmp = CreateBitmap(32, 32, 1, 32, null());
-        let old = SelectObject(dc, bmp);
-        for number in [1, 2] {
-            let h = icon(Some(75), number, true);
-            assert!(!h.is_null());
-            assert_ne!(DrawIconEx(dc, 0, 0, h, 32, 32, 0, null_mut(), DI_NORMAL), 0);
-            let dot = GetPixel(dc, 26, 26);
-            DestroyIcon(h);
-            assert_eq!(dot, rgb(0x2699ff));
-        }
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-    }
 }
 pub unsafe fn draw(h: HWND, s: &State) {
     let mut ps: PAINTSTRUCT = zeroed();
@@ -247,19 +212,14 @@ pub unsafe fn draw(h: HWND, s: &State) {
             text(283, y + 32, 96, 13, true, blue, "＋ 添加账号");
             continue;
         }
-        let hit = Hit::Alias(index);
-        let badge = s.icons.iter().flatten().find(|r| r.row == Some(index));
-        if let Some(icon) = badge {
-            if s.focus_icon == icon.number && !s.prefs.private {
-                let color = if icon.number == 1 { 0x10b58c } else { 0x9271f4 };
-                let brush = CreateSolidBrush(rgb(color));
-                let region =
-                    CreateRoundRectRgn(px(6), px(y + 13), px(10), px(y + 52), px(4), px(4));
-                FillRgn(dc, region, brush);
-                DeleteObject(region);
-                DeleteObject(brush);
-            }
+        if s.widget.focus.as_ref() == Some(&r.4) && !s.prefs.private {
+            let b = CreateSolidBrush(rgb(blue));
+            let g = CreateRoundRectRgn(px(5), px(y + 14), px(9), px(y + 51), px(4), px(4));
+            FillRgn(dc, g, b);
+            DeleteObject(g);
+            DeleteObject(b);
         }
+        let hit = Hit::Alias(index);
         let editable = !s.prefs.private && !r.4.is_empty();
         let codex = r.0 == "Codex";
         let alias = s.aliases[&r.4].as_str().filter(|n| !n.is_empty());
@@ -278,29 +238,6 @@ pub unsafe fn draw(h: HWND, s: &State) {
             r.1.clone()
         };
         text(18, y + 21, if codex { 99 } else { 158 }, 15, true, fg, &r.0);
-        if let Some(icon) = badge.filter(|_| !s.prefs.private) {
-            text(
-                70,
-                y + 21,
-                22,
-                14,
-                true,
-                if icon.number == 1 {
-                    if night {
-                        0x54dfbc
-                    } else {
-                        0x008968
-                    }
-                } else {
-                    if night {
-                        0xb4a1ff
-                    } else {
-                        0x7255cf
-                    }
-                },
-                if icon.number == 1 { "①" } else { "②" },
-            );
-        }
         text(
             18,
             y + 44,
@@ -316,13 +253,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
         );
         if editable {
             text(
-                if badge.is_some() {
-                    94
-                } else if codex {
-                    75
-                } else {
-                    122
-                },
+                if codex { 75 } else { 122 },
                 y + 21,
                 26,
                 13,

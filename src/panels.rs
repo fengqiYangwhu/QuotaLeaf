@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     General,
+    Widget,
     Smart,
     Health(usize),
     Accounts,
@@ -29,7 +30,11 @@ enum Action {
     Page(Page),
     Interval(u32),
     Ring(usize),
-    Dual(bool),
+    Mode(bool),
+    Style(usize),
+    Select(usize),
+    DefaultAccounts,
+    Shift(i32),
     Low,
     Adaptive,
     Private,
@@ -237,19 +242,38 @@ impl Panel {
             }
             Action::Interval(v) => self.prefs.interval = v,
             Action::Ring(v) => self.prefs.ring = v,
-            Action::Dual(v) => {
-                self.prefs.dual = v;
-                if v && self.prefs.ring == 2 {
-                    self.prefs.ring = 0
-                }
+            Action::Mode(v) => {
+                self.prefs.widget = v;
                 self.msg = if self.prefs.private {
                     "隐私模式下仅显示静态图标"
                 } else if v {
-                    "按账号顺序显示前两个 Codex，蓝点表示当前账号"
+                    "小组件已开启，右键组件可调整样式"
                 } else {
-                    "仅显示当前账号"
+                    "仅显示当前 Codex 账号"
                 }
                 .into();
+            }
+            Action::Style(v) => {
+                self.prefs.style = v;
+            }
+            Action::Shift(v) => self.prefs.shift = (self.prefs.shift + v).clamp(0, 8000),
+            Action::DefaultAccounts => self.prefs.selection.clear(),
+            Action::Select(i) => {
+                let mut keys: Vec<_> = widget::selected(&self.rows, &self.prefs)
+                    .iter()
+                    .map(|&j| self.rows[j].4.clone())
+                    .collect();
+                let id = &self.rows[i].4;
+                if keys.contains(id) {
+                    keys.retain(|k| k != id)
+                } else {
+                    keys.push(id.clone())
+                }
+                if keys.is_empty() {
+                    self.msg = "请至少保留一个账号".into()
+                } else {
+                    self.prefs.selection = keys
+                }
             }
             Action::Adaptive => self.prefs.adaptive = !self.prefs.adaptive,
             Action::Private => self.prefs.private = !self.prefs.private,
@@ -362,7 +386,10 @@ impl Panel {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.prefs = self.prefs.clone();
                     if self.prefs.private != old.private
-                        || self.prefs.dual != old.dual
+                        || self.prefs.widget != old.widget
+                        || self.prefs.style != old.style
+                        || self.prefs.selection != old.selection
+                        || self.prefs.shift != old.shift
                         || self.prefs.ring != old.ring
                     {
                         st.update_icon(true);
@@ -443,6 +470,7 @@ pub unsafe fn settings(h: HWND, page: usize, reason: isize) {
             1 => Page::Accounts,
             2 => Page::Add,
             3 => Page::Smart,
+            4 => Page::Widget,
             _ => Page::General,
         });
         p.installed = if state.demo {
@@ -703,7 +731,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
             2 => a = Action::Close,
             _ => return 0,
         },
-        WM_MOUSEWHEEL if matches!(p.page, Page::Accounts | Page::Hidden) => {
+        WM_MOUSEWHEEL if matches!(p.page, Page::Accounts | Page::Hidden | Page::Widget) => {
             a = if (w >> 16) as i16 > 0 {
                 Action::Prev
             } else {
@@ -974,11 +1002,15 @@ impl Canvas {
                 20,
                 241,
                 &[
-                    ("常规", Action::Page(Page::General), p.page == Page::General),
+                    (
+                        "常规",
+                        Action::Page(Page::General),
+                        matches!(p.page, Page::General | Page::Widget),
+                    ),
                     (
                         "账号管理",
                         Action::Page(Page::Accounts),
-                        !matches!(p.page, Page::General | Page::Smart),
+                        !matches!(p.page, Page::General | Page::Widget | Page::Smart),
                     ),
                     ("高级", Action::Page(Page::Smart), p.page == Page::Smart),
                 ],
@@ -1003,29 +1035,41 @@ impl Canvas {
         });
         self.segment(175, 83, 290, &items);
         self.rect(Area(43, 126, 420, 1), 0, self.line);
-        self.title(43, 154, 137, "Codex 托盘");
+        self.title(43, 154, 137, "任务栏显示");
         self.segment(
             209,
             137,
             256,
             &[
-                ("当前账号", Action::Dual(false), !p.prefs.dual),
-                ("双账号", Action::Dual(true), p.prefs.dual),
+                ("应用图标", Action::Mode(false), !p.prefs.widget),
+                ("小组件", Action::Mode(true), p.prefs.widget),
             ],
         );
         self.rect(Area(43, 181, 420, 1), 0, self.line);
-        self.title(43, 209, 124, "托盘圆环");
-        let ring = p.prefs.ring;
-        self.segment(
-            209,
-            192,
-            256,
-            &[
-                ("5 小时", Action::Ring(0), ring == 0),
-                ("7 天", Action::Ring(1), ring == 1),
-                ("静态图标", Action::Ring(2), ring == 2),
-            ],
-        );
+        if p.prefs.widget {
+            self.title(43, 209, 124, "任务栏小组件");
+            self.button(
+                Area(209, 192, 256, 34),
+                Action::Page(Page::Widget),
+                "样式与账号  ›",
+                self.blue,
+                self.line,
+                13,
+            );
+        } else {
+            self.title(43, 209, 124, "托盘圆环");
+            let ring = p.prefs.ring;
+            self.segment(
+                209,
+                192,
+                256,
+                &[
+                    ("5 小时", Action::Ring(0), ring == 0),
+                    ("7 天", Action::Ring(1), ring == 1),
+                    ("静态图标", Action::Ring(2), ring == 2),
+                ],
+            );
+        }
         self.rect(Area(24, 249, 460, 124), 15, self.box_bg);
         self.toggle(
             280,
@@ -1049,6 +1093,125 @@ impl Canvas {
             "登录 Windows 后在系统托盘运行",
             p.auto,
             Action::Startup,
+        );
+    }
+    unsafe fn widget(&mut self, p: &Panel) {
+        let prefs = &p.prefs;
+        self.title(28, 88, 155, "任务栏显示");
+        self.segment(
+            209,
+            71,
+            275,
+            &[
+                ("应用图标", Action::Mode(false), !prefs.widget),
+                ("小组件", Action::Mode(true), prefs.widget),
+            ],
+        );
+        for (i, label) in [
+            "极简双环",
+            "圆环 + 百分比",
+            "圆环 + 别名",
+            "双行数据",
+            "紧凑胶囊",
+            "纯数字",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let chosen = prefs.style == i;
+            self.button(
+                Area(
+                    24 + 156 * (i % 3) as i32,
+                    117 + 37 * (i / 3) as i32,
+                    148,
+                    31,
+                ),
+                Action::Style(i),
+                label,
+                if chosen { 0xffffff } else { self.fg },
+                if chosen { 0x1266c8 } else { self.box_bg },
+                13,
+            );
+        }
+        let selected = widget::selected(&p.rows, prefs);
+        self.title(
+            28,
+            211,
+            210,
+            &format!("显示账号  ·  已选 {}", selected.len()),
+        );
+        self.button(
+            Area(360, 198, 124, 26),
+            Action::DefaultAccounts,
+            "恢复默认选择",
+            self.blue,
+            self.bg,
+            12,
+        );
+        if p.rows.is_empty() {
+            self.hint(33, 261, 430, "添加账号后即可在这里选择")
+        }
+        for (i, r) in p.rows.iter().enumerate().skip(p.first).take(5) {
+            let y = 232 + (i - p.first) as i32 * 37;
+            let chosen = selected.contains(&i);
+            let name = if prefs.private {
+                format!("账号 {:02}", i + 1)
+            } else {
+                r.display(&p.aliases)
+            };
+            let act = Action::Select(i);
+            let bg = if p.press == act {
+                mix(self.box_bg, self.blue, 0.18)
+            } else if p.hover == act || chosen {
+                mix(self.box_bg, self.blue, 0.08)
+            } else {
+                self.box_bg
+            };
+            let area = Area(24, y, 460, 33);
+            self.rect(area, 9, bg);
+            self.controls.push((area, act));
+            self.label(
+                32,
+                y + 16,
+                29,
+                16,
+                600,
+                if chosen { self.blue } else { self.muted },
+                true,
+                if chosen { "✓" } else { "○" },
+            );
+            self.label(69, y + 16, 106, 13, 600, self.fg, false, &r.0);
+            self.label(181, y + 16, 230, 13, 500, self.fg, false, &name);
+            if r.4 == p.active && r.0 == "Codex" {
+                self.label(417, y + 16, 54, 12, 600, self.blue, true, "当前")
+            }
+        }
+        self.pager(p);
+        self.button(
+            Area(267, 424, 34, 28),
+            Action::Shift(-16),
+            "−",
+            self.blue,
+            self.line,
+            16,
+        );
+        self.label(
+            302,
+            438,
+            145,
+            12,
+            500,
+            self.muted,
+            true,
+            &format!("向左偏移  {} px", prefs.shift),
+        );
+        self.button(
+            Area(450, 424, 34, 28),
+            Action::Shift(16),
+            "+",
+            self.blue,
+            self.line,
+            16,
         );
     }
     unsafe fn smart(&mut self, p: &Panel) {
@@ -1717,9 +1880,14 @@ impl Canvas {
             "演示模式 · 不保存改动"
         } else {
             match p.page {
-                Page::General if p.prefs.dual && !p.prefs.private && p.prefs.ring < 2 => {
-                    "按列表顺序显示前两个 Codex，蓝点表示当前账号"
+                Page::Widget if p.prefs.private => "隐私模式已隐藏小组件",
+                Page::Widget if !p.prefs.widget => "切换到小组件模式即可显示所选账号",
+                Page::Widget
+                    if !p.rows.is_empty() && widget::selected(&p.rows, &p.prefs).is_empty() =>
+                {
+                    "未找到已选账号，请重新选择或恢复默认"
                 }
+                Page::Widget => "外环 5 小时 · 内环 7 天 · 其他服务按实际额度显示",
                 Page::General => "更改自动保存",
                 Page::Accounts if p.prefs.private => "隐私模式 · 点击左侧图标查看凭据与刷新",
                 Page::Accounts => "点击左侧图标查看凭据与刷新，点名称改备注",
@@ -1766,6 +1934,14 @@ impl Canvas {
                     13,
                 );
             }
+            Page::Widget => self.button(
+                Area(385, 461, 99, 36),
+                Action::Page(Page::General),
+                "返回",
+                self.blue,
+                self.line,
+                13,
+            ),
             Page::Health(_) | Page::Add | Page::Hidden => self.button(
                 Area(385, 461, 99, 36),
                 Action::Page(Page::Accounts),
@@ -1828,6 +2004,7 @@ unsafe fn draw(h: HWND, p: &mut Panel) {
     c.header(p);
     match p.page {
         Page::General => c.general(p),
+        Page::Widget => c.widget(p),
         Page::Smart => c.smart(p),
         Page::Health(i) => c.health(p, i),
         Page::Accounts => c.accounts(p),
