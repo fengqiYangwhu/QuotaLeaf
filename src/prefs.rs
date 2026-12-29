@@ -15,6 +15,7 @@ pub struct Prefs {
     pub recovered: bool,
     pub ring: usize,
     pub widget: bool,
+    pub focus_layout: bool,
     pub style: usize,
     pub selection: Vec<String>,
     pub shift: i32,
@@ -32,6 +33,7 @@ impl Prefs {
                 .collect::<Vec<_>>()
         };
         Self {
+            focus_layout: v["layout"] == "focus",
             widget: v["widget"].as_bool().unwrap_or(v["dual"] == true),
             style: v["style"].as_u64().filter(|x| *x < 6).unwrap_or(1) as usize,
             selection: strings("selection"),
@@ -63,7 +65,7 @@ impl Prefs {
         Self::parse(&data::read(data::root().join("preferences.json")))
     }
     pub fn save(&self) -> local::Outcome<()> {
-        let value = json!({"widget":self.widget,"style":self.style,"selection":self.selection,"shift":self.shift,"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
+        let value = json!({"layout":if self.focus_layout{"focus"}else{"list"},"widget":self.widget,"style":self.style,"selection":self.selection,"shift":self.shift,"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
         local::write_atomic(
             &data::root().join("preferences.json"),
             &serde_json::to_vec_pretty(&value).unwrap(),

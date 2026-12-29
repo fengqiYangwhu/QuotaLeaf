@@ -6,6 +6,7 @@ mod local;
 mod monitor;
 mod panels;
 mod prefs;
+mod render;
 mod update;
 mod widget;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -16,6 +17,7 @@ enum Hit {
     #[default]
     None,
     Pin,
+    Layout,
     Refresh,
     Menu,
     Next,
@@ -23,11 +25,134 @@ enum Hit {
     Alias(usize),
     Switch(usize),
 }
-const HEADER: i32 = 84;
-const ROW: i32 = 74;
-const FOOTER: i32 = 50;
-const QUOTAS: i32 = 222;
-const SWITCH: i32 = 163;
+const WIDTH: i32 = 408;
+const HEADER: i32 = 64;
+const LEGEND: i32 = 32;
+const ROW: i32 = 84;
+const SHORT: i32 = 68;
+const FEATURE: i32 = 162;
+const FOOTER: i32 = 52;
+const QUOTAS: i32 = 218;
+const SWITCH: i32 = 156;
+
+// Keep the selected account anchored without reordering the source list.
+// All pointer actions refer to original source indices, including on later pages.
+#[derive(Clone, Copy)]
+struct Layout {
+    hero: Option<usize>,
+    count: usize,
+    offset: usize,
+}
+impl Layout {
+    fn new(rows: &[data::Row], active: &str, focus: bool, offset: usize) -> Self {
+        let hero = if focus && !active.is_empty() {
+            rows.iter().position(|r| r.0 == "Codex" && r.4 == active)
+        } else {
+            None
+        };
+        let count = rows.len().min(6);
+        Self {
+            hero,
+            count,
+            offset: offset.min(rows.len() - count),
+        }
+    }
+    fn first_y(self) -> i32 {
+        HEADER + if self.hero.is_some() { FEATURE } else { LEGEND }
+    }
+    fn row_height(self) -> i32 {
+        if self.hero.is_some() {
+            SHORT
+        } else {
+            ROW
+        }
+    }
+    fn height(self) -> i32 {
+        self.first_y()
+            + self.row_height() * (self.count - usize::from(self.hero.is_some())) as i32
+            + FOOTER
+    }
+    fn items(self) -> impl Iterator<Item = (usize, i32)> {
+        (0..self.count - usize::from(self.hero.is_some())).map(move |slot| {
+            let pos = slot + self.offset;
+            let index = pos + usize::from(self.hero.is_some_and(|h| pos >= h));
+            (index, self.first_y() + slot as i32 * self.row_height())
+        })
+    }
+    fn offset_for(self, index: usize) -> usize {
+        if self.hero == Some(index) {
+            0
+        } else {
+            index - usize::from(self.hero.is_some_and(|h| h < index))
+        }
+    }
+    fn hit(self, rows: &[data::Row], active: &str, private: bool, x: i32, y: i32) -> Hit {
+        if !(0..WIDTH).contains(&x) || !(0..self.height()).contains(&y) {
+            return Hit::None;
+        }
+        if y < HEADER {
+            return match (x, y) {
+                (284..=319, 12..=51) => Hit::Layout,
+                (320..=355, 12..=51) => Hit::Pin,
+                (356..=394, 12..=51) => Hit::Menu,
+                _ => Hit::None,
+            };
+        }
+        if y >= self.height() - FOOTER {
+            return if x >= 292 {
+                Hit::Refresh
+            } else if rows.len() > self.count {
+                Hit::Next
+            } else {
+                Hit::None
+            };
+        }
+        if let Some(hero) = self.hero {
+            if y < self.first_y() {
+                return if !(16..392).contains(&x) || y >= HEADER + FEATURE - 10 {
+                    Hit::None
+                } else if y >= HEADER + 49 {
+                    Hit::One(hero)
+                } else if x < 275 && !private {
+                    Hit::Alias(hero)
+                } else {
+                    Hit::None
+                };
+            }
+        }
+        let Some((idx, top)) = self
+            .items()
+            .find(|(_, top)| y >= *top && y < *top + self.row_height())
+        else {
+            return Hit::None;
+        };
+        let r = &rows[idx];
+        if r.0 == "QuotaLeaf" {
+            return Hit::Menu;
+        }
+        let compact = self.hero.is_some();
+        if (QUOTAS..396).contains(&x) || (!compact && (14..65).contains(&x)) {
+            return Hit::One(idx);
+        }
+        let current = !active.is_empty() && r.4 == active;
+        if r.0 == "Codex" && (SWITCH..QUOTAS).contains(&x) {
+            if !current
+                && !active.is_empty()
+                && r.6 > 0
+                && !r.4.is_empty()
+                && (y - top - self.row_height() / 2 + 11).abs() <= 16
+            {
+                return Hit::Switch(idx);
+            }
+            return Hit::None;
+        }
+        let left = if compact { 18 } else { 65 };
+        if x >= left && x < QUOTAS && !private && !r.4.is_empty() {
+            return Hit::Alias(idx);
+        }
+        Hit::None
+    }
+}
 const EDIT: u32 = WM_APP + 4;
 const PICK: u32 = WM_APP + 5;
 const OPEN_MENU: u32 = WM_APP + 6;
@@ -94,8 +219,16 @@ impl State {
     fn visible(&self) -> usize {
         self.rows.len().min(6)
     }
+    fn layout(&self) -> Layout {
+        Layout::new(
+            &self.rows,
+            &self.active,
+            self.prefs.focus_layout,
+            self.offset,
+        )
+    }
     fn height(&self) -> i32 {
-        HEADER + FOOTER + ROW * self.visible() as i32
+        self.layout().height()
     }
     fn scan(&mut self) {
         if self.demo {
@@ -106,51 +239,8 @@ impl State {
         self.last_scan = Instant::now();
     }
     fn hit(&self, x: i32, y: i32) -> Hit {
-        if y < 0 || x < 0 || x >= 394 || y >= self.height() {
-            return Hit::None;
-        }
-        if y < HEADER {
-            return if x >= 303 && (10..49).contains(&y) {
-                Hit::Pin
-            } else {
-                Hit::None
-            };
-        }
-        if y >= self.height() - FOOTER {
-            return match x {
-                318.. => Hit::Menu,
-                248.. => Hit::Refresh,
-                _ if self.rows.len() > self.visible() => Hit::Next,
-                _ => Hit::None,
-            };
-        }
-        let idx = self.offset + ((y - HEADER) / ROW) as usize;
-        let Some(r) = self.rows.get(idx) else {
-            return Hit::None;
-        };
-        if r.0 == "QuotaLeaf" {
-            return Hit::Menu;
-        }
-        if x >= QUOTAS || (10..56).contains(&x) {
-            return Hit::One(idx);
-        }
-        if !self.prefs.private
-            && x >= 56
-            && x < (if r.0 == "Codex" { SWITCH } else { QUOTAS })
-            && !r.4.is_empty()
-        {
-            return Hit::Alias(idx);
-        }
-        if (SWITCH..QUOTAS).contains(&x)
-            && r.0 == "Codex"
-            && r.6 > 0
-            && !self.active.is_empty()
-            && !r.4.is_empty()
-            && r.4 != self.active
-        {
-            return Hit::Switch(idx);
-        }
-        Hit::None
+        self.layout()
+            .hit(&self.rows, &self.active, self.prefs.private, x, y)
     }
     fn point(&self, l: isize) -> Hit {
         self.hit(
@@ -186,6 +276,29 @@ impl State {
     }
     unsafe fn click(&mut self, h: HWND, hit: Hit) {
         match hit {
+            Hit::Layout => {
+                self.prefs.focus_layout = !self.prefs.focus_layout;
+                if !self.demo && self.prefs.save().is_err() {
+                    self.prefs.focus_layout = !self.prefs.focus_layout;
+                    self.notify(h, "未能保存布局");
+                    return;
+                }
+                self.offset = 0;
+                self.hovered = Hit::None;
+                self.place(h);
+                self.notify(
+                    h,
+                    if self.prefs.focus_layout {
+                        if self.layout().hero.is_none() {
+                            "未识别当前 Codex，暂用列表"
+                        } else {
+                            "当前账号优先"
+                        }
+                    } else {
+                        "轻盈列表"
+                    },
+                );
+            }
             Hit::Pin => {
                 self.pinned = !self.pinned;
                 self.notify(
@@ -265,6 +378,10 @@ impl State {
         self.schedule(h, None, false);
     }
     unsafe fn place(&mut self, h: HWND) {
+        if !self.shown {
+            self.scan();
+            self.update_icon(false);
+        }
         let m = MonitorFromPoint(self.anchor, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -276,7 +393,7 @@ impl State {
         self.dpi = (xdpi as i32)
             .max(96)
             .min(((r.bottom - r.top - 16) * 96 / self.height()).max(72));
-        let w = 394 * self.dpi / 96;
+        let w = WIDTH * self.dpi / 96;
         let height = self.height() * self.dpi / 96;
         let x = (self.anchor.x - w / 2).min(r.right - w - 8).max(r.left + 8);
         let y = if self.anchor.y < r.top + height + 8 {
@@ -284,7 +401,7 @@ impl State {
         } else {
             (self.anchor.y - height - 8).min(r.bottom - height - 8)
         };
-        let radius = 38 * self.dpi / 96;
+        let radius = 46 * self.dpi / 96;
         let region = CreateRoundRectRgn(0, 0, w + 1, height + 1, radius, radius);
         if SetWindowRgn(h, region, 0) == 0 {
             DeleteObject(region);
@@ -298,10 +415,6 @@ impl State {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        if !self.shown {
-            self.scan();
-            self.update_icon(false);
-        }
         self.shown = true;
         self.leave = None;
         SetTimer(h, 2, 100, None);
@@ -317,6 +430,7 @@ impl State {
         KillTimer(h, 2);
         KillTimer(h, 3);
         ShowWindow(h, SW_HIDE);
+        SetTimer(h, 8, 8000, None);
     }
     unsafe fn menu(&mut self, h: HWND) {
         let m = CreatePopupMenu();
@@ -537,12 +651,21 @@ impl State {
     }
     unsafe fn dispatch(&mut self, h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
         match msg {
+            WM_TIMER if w == 8 => {
+                KillTimer(h, 8);
+                if !self.shown && !self.modal && (!self.prefs.widget || self.prefs.private) {
+                    render::release();
+                }
+            }
             WM_TIMER if w == 7 => self.sync_widget(false),
             WM_TIMER if w == 5 => {
                 if !self.demo {
                     let next = local::active();
                     if next != self.active {
                         self.active = next;
+                        if self.shown && self.prefs.focus_layout {
+                            self.place(h)
+                        }
                         InvalidateRect(h, null(), 0);
                     } else if self.prefs.widget {
                         return Some(0);
@@ -650,6 +773,9 @@ impl State {
                     if prev.0 != self.active || !self.prefs.widget {
                         self.update_icon(false);
                     }
+                    if prev.0 != self.active && self.prefs.focus_layout {
+                        self.place(h)
+                    }
                     if prev.0 != self.active || prev.1 != self.model {
                         InvalidateRect(h, null(), 0);
                     }
@@ -754,6 +880,9 @@ impl State {
                 }
                 self.scan();
                 self.update_icon(false);
+                if self.shown && self.prefs.focus_layout {
+                    self.place(h);
+                }
                 if let Some(outcome) = JOB.lock().unwrap().take() {
                     let msg = match outcome {
                         Ok(m) | Err(m) => m,
@@ -1047,5 +1176,58 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        render::release();
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn keeps_active_visible_and_actions_aligned() {
+        let mut rows = data::demo();
+        rows.extend(data::demo());
+        rows[6].0 = "Codex".into();
+        rows[6].4 = "last".into();
+        for active in ["last", rows[0].4.as_str(), rows[1].4.as_str(), "missing"] {
+            for focus in [true, false] {
+                let mut all = std::collections::HashSet::new();
+                for offset in 0..=2 {
+                    let l = Layout::new(&rows, active, focus, offset);
+                    let mut page = std::collections::HashSet::new();
+                    if let Some(i) = l.hero {
+                        assert_eq!(rows[i].4, active);
+                        page.insert(i);
+                        assert_eq!(l.hit(&rows, active, false, 52, HEADER + 92), Hit::One(i));
+                        assert_eq!(l.hit(&rows, active, true, 52, HEADER + 20), Hit::None);
+                    }
+                    for (idx, y) in l.items() {
+                        assert!(page.insert(idx));
+                        assert!(idx < rows.len());
+                        let mid = y + l.row_height() / 2 - 11;
+                        assert_eq!(l.hit(&rows, active, false, 90, mid), Hit::Alias(idx));
+                        assert_eq!(l.hit(&rows, active, true, 90, mid), Hit::None);
+                        assert_eq!(l.hit(&rows, active, false, 291, mid), Hit::One(idx));
+                        if rows[idx].0 == "Codex" && rows[idx].4 != active {
+                            assert_eq!(l.hit(&rows, active, false, 183, mid), Hit::Switch(idx))
+                        }
+                    }
+                    assert_eq!(page.len(), 6);
+                    all.extend(page)
+                }
+                assert_eq!(all.len(), rows.len());
+            }
+        }
+    }
+    #[test]
+    fn list_is_default_and_unknown_login_keeps_rows() {
+        let rows = data::demo();
+        assert!(!prefs::Prefs::parse(&serde_json::json!({})).focus_layout);
+        assert!(prefs::Prefs::parse(&serde_json::json!({"layout":"focus"})).focus_layout);
+        let l = Layout::new(&rows, "", true, 0);
+        assert_eq!(l.hero, None);
+        assert_eq!(l.items().count(), rows.len());
+        assert_eq!(l.hit(&rows, "", false, 300, 30), Hit::Layout);
+        assert_eq!(l.hit(&rows, "", false, 375, 30), Hit::Menu);
     }
 }

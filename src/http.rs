@@ -83,7 +83,7 @@ fn request(name: &str, token: &str, project: Option<&str>, code: &mut u32) -> Op
     };
     unsafe {
         let session = handle(WinHttpOpen(
-            wide("QuotaLeaf/0.9").as_ptr(),
+            wide("QuotaLeaf/0.10").as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),

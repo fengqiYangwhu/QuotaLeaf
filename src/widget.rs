@@ -307,7 +307,10 @@ impl State {
         }
         self.pinned = msg == WM_LBUTTONUP;
         self.widget.focus = Some(row.4.clone());
-        self.offset = idx.min(self.rows.len() - self.visible());
+        self.offset = self
+            .layout()
+            .offset_for(idx)
+            .min(self.rows.len() - self.visible());
         self.anchor = POINT {
             x: g.x + col as i32 * g.cell + g.cell / 2,
             y: g.y + g.height / 2,
@@ -396,153 +399,111 @@ unsafe fn draw(target: HDC, s: &State) {
     } else {
         (0xf6f8fb, 0x1b2433, 0xd6dfe8, 0x006950, 0x165dbe, 0xb32923)
     };
-    let fill = |left, top, right, bottom, color| {
-        let brush = CreateSolidBrush(rgb(color));
-        FillRect(
-            dc,
-            &RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
-            brush,
-        );
-        DeleteObject(brush);
-    };
-    fill(0, 0, g.width(), g.height, bg);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let px = |n: i32| (n * g.dpi + 48) / 96;
-    let cy = g.height / 2;
-    let text = |left, right, center: i32, size, color, txt: &str| {
-        let font = CreateFontW(
-            -px(size),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, rgb(color));
-        let mut rc = RECT {
-            left,
-            right,
-            top: center - px(12),
-            bottom: center + px(12),
+    render::Surface::frame(dc, g.width(), g.height, 96, |surface| {
+        let fill = |left, top, right, bottom, color| {
+            surface.rect(left, top, right - left, bottom - top, 0, color)
         };
-        DrawTextW(
-            dc,
-            wide(txt).as_ptr(),
-            -1,
-            &mut rc,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        SelectObject(dc, old);
-        DeleteObject(font);
-    };
-    let now = data::now();
-    for (j, &i) in b.items.iter().skip(b.start).take(g.count).enumerate() {
-        let Some(r) = s.rows.get(i) else { continue };
-        let x = j as i32 * g.cell;
-        let end = x + g.cell;
-        let active = r.0 == "Codex" && r.4 == s.active;
-        let vals = [value(r, 0, now), value(r, 1, now)];
-        let colors = [0, 1].map(|k| match vals[k] {
-            Some(v) if v < 10. => red,
-            None => mix(fg, bg, 0.35),
-            _ => [green, blue][k],
-        });
-        let pct = |k: usize| {
-            vals[k].map_or_else(
-                || "—".into(),
-                |v| format!("{}%", if v < 10. { v.floor() } else { v.round() }),
-            )
+        fill(0, 0, g.width(), g.height, bg);
+        let px = |v: i32| (v * g.dpi + 48) / 96;
+        let cy = g.height / 2;
+        let text = |left, right, center, size, color, txt: &str| {
+            surface.text(left, center, right - left, px(size), 600, color, true, txt)
         };
-        if j > 0 {
-            fill(x, cy - px(8), x + px(1), cy + px(8), track)
-        }
-        let style = s.prefs.style;
-        if style <= 2 {
-            rings(
-                dc,
-                x + px(17),
-                cy,
-                px(13).min(cy - 1),
-                vals,
-                colors,
-                track,
-                bg,
-                active.then_some(blue),
-            );
-        } else if active {
-            fill(
-                x + g.cell / 2 - px(6),
-                g.height - px(2),
-                x + g.cell / 2 + px(6),
-                g.height,
-                blue,
-            )
-        }
-        match style {
-            1 => text(
-                x + px(31),
-                end - px(3),
-                cy,
-                14,
-                if colors[0] == red { red } else { fg },
-                &pct(0),
-            ),
-            2 => text(x + px(31), end - px(5), cy, 13, fg, &r.display(&s.aliases)),
-            3 => {
-                for k in 0..2 {
-                    let y = cy + (2 * k as i32 - 1) * cy / 2;
-                    text(
-                        x,
-                        end,
-                        y,
-                        if cy < px(15) { 10 } else { 12 },
-                        colors[k],
-                        &format!("{}  {}", r.3[k], pct(k)),
-                    );
+        let now = data::now();
+        for (j, &i) in b.items.iter().skip(b.start).take(g.count).enumerate() {
+            let Some(r) = s.rows.get(i) else { continue };
+            let x = j as i32 * g.cell;
+            let end = x + g.cell;
+            let active = r.0 == "Codex" && r.4 == s.active;
+            let vals = [value(r, 0, now), value(r, 1, now)];
+            let colors = [0, 1].map(|k| match vals[k] {
+                Some(v) if v < 10. => red,
+                None => mix(fg, bg, 0.35),
+                _ => [green, blue][k],
+            });
+            let pct = |k: usize| {
+                vals[k].map_or_else(
+                    || "—".into(),
+                    |v| format!("{}%", if v < 10. { v.floor() } else { v.round() }),
+                )
+            };
+            if j > 0 {
+                fill(x, cy - px(8), x + px(1), cy + px(8), track)
+            }
+            let style = s.prefs.style;
+            if style <= 2 {
+                surface.rings(
+                    x + px(17),
+                    cy,
+                    px(13).min(cy - 1),
+                    vals,
+                    colors,
+                    track,
+                    bg,
+                    active.then_some(blue),
+                );
+            } else if active {
+                fill(
+                    x + g.cell / 2 - px(6),
+                    g.height - px(2),
+                    x + g.cell / 2 + px(6),
+                    g.height,
+                    blue,
+                )
+            }
+            match style {
+                1 => text(
+                    x + px(31),
+                    end - px(3),
+                    cy,
+                    14,
+                    if colors[0] == red { red } else { fg },
+                    &pct(0),
+                ),
+                2 => text(x + px(31), end - px(5), cy, 13, fg, &r.display(&s.aliases)),
+                3 => {
+                    for k in 0..2 {
+                        let y = cy + (2 * k as i32 - 1) * cy / 2;
+                        text(
+                            x,
+                            end,
+                            y,
+                            if cy < px(15) { 10 } else { 12 },
+                            colors[k],
+                            &format!("{}  {}", r.3[k], pct(k)),
+                        );
+                    }
                 }
+                4 => {
+                    let h = px(11).min(cy - 2);
+                    surface.rect(
+                        x + px(4),
+                        cy - h,
+                        g.cell - 2 * px(4),
+                        2 * h,
+                        h,
+                        mix(bg, colors[0], 0.13),
+                    );
+                    text(x, end, cy, 13, colors[0], &pct(0));
+                }
+                5 => text(
+                    x,
+                    end,
+                    cy,
+                    15,
+                    if colors[0] == red { red } else { fg },
+                    &pct(0),
+                ),
+                _ => {}
             }
-            4 => {
-                let brush = CreateSolidBrush(rgb(mix(bg, colors[0], 0.13)));
-                let old = SelectObject(dc, brush);
-                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                let h = px(11).min(cy - 2);
-                RoundRect(dc, x + px(4), cy - h, end - px(3), cy + h + 1, 2 * h, 2 * h);
-                SelectObject(dc, pen);
-                SelectObject(dc, old);
-                DeleteObject(brush);
-                text(x, end, cy, 13, colors[0], &pct(0));
-            }
-            5 => text(
-                x,
-                end,
-                cy,
-                15,
-                if colors[0] == red { red } else { fg },
-                &pct(0),
-            ),
-            _ => {}
         }
-    }
-    if b.start > 0 {
-        fill(0, cy - px(5), px(2), cy + px(5), blue)
-    }
-    if b.start + g.count < b.items.len() {
-        fill(g.width() - px(2), cy - px(5), g.width(), cy + px(5), blue)
-    }
+        if b.start > 0 {
+            fill(0, cy - px(5), px(2), cy + px(5), blue)
+        }
+        if b.start + g.count < b.items.len() {
+            fill(g.width() - px(2), cy - px(5), g.width(), cy + px(5), blue)
+        }
+    });
     BitBlt(target, 0, 0, g.width(), g.height, dc, 0, 0, SRCCOPY);
     SelectObject(dc, previous);
     DeleteObject(bitmap);

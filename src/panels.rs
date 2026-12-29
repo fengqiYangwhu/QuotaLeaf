@@ -31,6 +31,7 @@ enum Action {
     Interval(u32),
     Ring(usize),
     Mode(bool),
+    Layout(bool),
     Style(usize),
     Select(usize),
     DefaultAccounts,
@@ -242,6 +243,7 @@ impl Panel {
             }
             Action::Interval(v) => self.prefs.interval = v,
             Action::Ring(v) => self.prefs.ring = v,
+            Action::Layout(v) => self.prefs.focus_layout = v,
             Action::Mode(v) => {
                 self.prefs.widget = v;
                 self.msg = if self.prefs.private {
@@ -385,6 +387,13 @@ impl Panel {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.prefs = self.prefs.clone();
+                    if old.focus_layout != self.prefs.focus_layout {
+                        st.offset = 0;
+                        st.hovered = Hit::None;
+                        if st.shown {
+                            st.place(GetWindow(h, GW_OWNER))
+                        }
+                    }
                     if self.prefs.private != old.private
                         || self.prefs.widget != old.widget
                         || self.prefs.style != old.style
@@ -506,6 +515,9 @@ pub unsafe fn settings(h: HWND, page: usize, reason: isize) {
         let mut b = s.borrow_mut();
         let state = b.as_mut().unwrap();
         state.modal = false;
+        if !state.shown {
+            SetTimer(h, 8, 8000, None);
+        }
         state.leave = None;
         state.prefs = p.prefs;
         state.aliases = p.aliases;
@@ -663,7 +675,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
                     0,
                     wide("Microsoft YaHei UI").as_ptr(),
                 );
-                p.brush = CreateSolidBrush(rgb(if paint::dark() { 0x222427 } else { 0xffffff }));
+                p.brush = CreateSolidBrush(rgb(if paint::dark() { 0x2b3039 } else { 0xffffff }));
                 SendMessageW(edit, WM_SETFONT, p.font as usize, 1);
                 SendMessageW(edit, 0x00c5, 32, 0);
                 SendMessageW(edit, 0x00b1, 0, -1);
@@ -716,7 +728,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
         WM_CTLCOLOREDIT => {
             let dc = w as HDC;
             let night = paint::dark();
-            SetBkColor(dc, rgb(if night { 0x222427 } else { 0xffffff }));
+            SetBkColor(dc, rgb(if night { 0x2b3039 } else { 0xffffff }));
             SetTextColor(dc, rgb(if night { 0xf6f8fa } else { 0x20242c }));
             return p.brush as isize;
         }
@@ -801,9 +813,8 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
     1
 }
 
-struct Canvas {
-    dc: HDC,
-    dpi: i32,
+struct Canvas<'a> {
+    surface: &'a render::Surface,
     bg: u32,
     box_bg: u32,
     fg: u32,
@@ -816,24 +827,9 @@ struct Canvas {
     down: Action,
     controls: Vec<(Area, Action)>,
 }
-impl Canvas {
-    fn px(&self, v: i32) -> i32 {
-        (v * self.dpi + 48) / 96
-    }
-    unsafe fn rect(&self, r: Area, rad: i32, color: u32) {
-        let Area(x, y, w, h) = r;
-        let b = CreateSolidBrush(rgb(color));
-        let region = CreateRoundRectRgn(
-            self.px(x),
-            self.px(y),
-            self.px(x + w) + 1,
-            self.px(y + h) + 1,
-            self.px(rad * 2),
-            self.px(rad * 2),
-        );
-        FillRgn(self.dc, region, b);
-        DeleteObject(region);
-        DeleteObject(b);
+impl Canvas<'_> {
+    unsafe fn rect(&self, Area(x, y, w, h): Area, rad: i32, color: u32) {
+        self.surface.rect(x, y, w, h, rad, color)
     }
     unsafe fn label(
         &self,
@@ -846,48 +842,7 @@ impl Canvas {
         center: bool,
         s: &str,
     ) {
-        let font = CreateFontW(
-            -self.px(sz),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide(if s.is_ascii() {
-                "Segoe UI"
-            } else {
-                "Microsoft YaHei UI"
-            })
-            .as_ptr(),
-        );
-        let old = SelectObject(self.dc, font);
-        SetTextColor(self.dc, rgb(color));
-        let mut r = RECT {
-            left: self.px(x),
-            right: self.px(x + w),
-            top: self.px(y - 18),
-            bottom: self.px(y + 18),
-        };
-        DrawTextW(
-            self.dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut r,
-            DT_SINGLELINE
-                | DT_NOPREFIX
-                | DT_VCENTER
-                | DT_END_ELLIPSIS
-                | if center { DT_CENTER } else { 0 },
-        );
-        SelectObject(self.dc, old);
-        DeleteObject(font);
+        self.surface.text(x, y, w, sz, weight, color, center, s)
     }
     unsafe fn title(&self, x: i32, y: i32, w: i32, s: &str) {
         self.label(x, y, w, 14, 600, self.fg, false, s)
@@ -928,7 +883,7 @@ impl Canvas {
         }
     }
     unsafe fn toggle(&mut self, y: i32, txt: &str, detail: &str, on: bool, a: Action) {
-        let area = Area(29, y - 28, 450, 56);
+        let area = Area(29, y - 24, 450, 48);
         if self.hover == a || self.down == a {
             self.rect(
                 area,
@@ -975,16 +930,7 @@ impl Canvas {
     }
     unsafe fn header(&mut self, p: &Panel) {
         let width = p.size().0;
-        paint::brand(
-            self.dc,
-            self.px(38),
-            self.px(37),
-            self.px(14),
-            self.bg,
-            self.line,
-            self.green,
-            self.blue,
-        );
+        self.surface.leaf(37, 37, 14);
         self.label(
             60,
             37,
@@ -1029,7 +975,7 @@ impl Canvas {
         }
     }
     unsafe fn general(&mut self, p: &Panel) {
-        self.rect(Area(24, 72, 460, 166), 15, self.box_bg);
+        self.rect(Area(24, 72, 460, 215), 15, self.box_bg);
         self.title(43, 100, 120, "自动刷新");
         let items = [1, 5, 15, 30, 60].map(|n| {
             (
@@ -1081,25 +1027,36 @@ impl Canvas {
                 ],
             );
         }
-        self.rect(Area(24, 249, 460, 124), 15, self.box_bg);
+        self.rect(Area(43, 234, 420, 1), 0, self.line);
+        self.title(43, 260, 145, "悬停面板布局");
+        self.segment(
+            209,
+            243,
+            256,
+            &[
+                ("轻盈列表", Action::Layout(false), !p.prefs.focus_layout),
+                ("当前账号优先", Action::Layout(true), p.prefs.focus_layout),
+            ],
+        );
+        self.rect(Area(24, 297, 460, 154), 15, self.box_bg);
         self.toggle(
-            280,
+            323,
             "低额度提醒",
             "剩余额度低于 10% 时通知一次",
             p.prefs.low,
             Action::Low,
         );
-        self.rect(Area(43, 311, 420, 1), 0, self.line);
+        self.rect(Area(43, 348, 420, 1), 0, self.line);
         self.toggle(
-            342,
+            374,
             "额度恢复提醒",
             "查询确认额度重置后通知",
             p.prefs.recovered,
             Action::Reset,
         );
-        self.rect(Area(24, 384, 460, 64), 15, self.box_bg);
+        self.rect(Area(43, 399, 420, 1), 0, self.line);
         self.toggle(
-            416,
+            425,
             "开机自动启动",
             "登录 Windows 后在系统托盘运行",
             p.auto,
@@ -1544,17 +1501,8 @@ impl Canvas {
                     [self.green, self.blue][k]
                 }
             });
-            widget::rings(
-                self.dc,
-                self.px(55),
-                self.px(y + 30),
-                self.px(17),
-                vals,
-                tones,
-                self.line,
-                bg,
-                None,
-            );
+            self.surface
+                .rings(55, y + 30, 18, vals, tones, self.line, bg, None);
             let editable = !p.prefs.private && !r.4.is_empty();
             let name = if p.prefs.private {
                 format!("账号 {:02}", i + 1)
@@ -2014,72 +1962,48 @@ unsafe fn draw(h: HWND, p: &mut Panel) {
     let mut area: RECT = zeroed();
     GetClientRect(h, &mut area);
     let dc = CreateCompatibleDC(target);
-    let scale = if p.dpi <= 120 { 2 } else { 1 };
-    let original = area;
-    area.right *= scale;
-    area.bottom *= scale;
     let bmp = CreateCompatibleBitmap(target, area.right, area.bottom);
     let last = SelectObject(dc, bmp);
     let (box_bg, fg, muted, line, blue, green, red) = paint::palette();
     let bg = if box_bg == 0xffffff {
-        0xf4f5f7
+        0xf2f5f9
     } else {
-        0x191a1c
+        0x20242c
     };
-    let mut c = Canvas {
-        dc,
-        dpi: p.dpi * scale,
-        bg,
-        box_bg,
-        fg,
-        muted,
-        blue,
-        line,
-        green,
-        red,
-        controls: vec![],
-        hover: p.hover,
-        down: p.press,
-    };
-    let b = CreateSolidBrush(rgb(bg));
-    FillRect(dc, &area, b);
-    DeleteObject(b);
-    SetBkMode(dc, TRANSPARENT as i32);
-    c.header(p);
-    match p.page {
-        Page::General => c.general(p),
-        Page::Widget => c.widget(p),
-        Page::Smart => c.smart(p),
-        Page::Health(i) => c.health(p, i),
-        Page::Accounts => c.accounts(p),
-        Page::Alias => c.editor(p, h),
-        Page::Add => c.add(p),
-        Page::Remove(i) => c.remove(p, i),
-        Page::Hidden => c.hidden(p),
-    }
-    if p.page != Page::Alias {
-        c.footer(p)
-    }
-    p.controls = c.controls;
-    if scale == 1 {
-        BitBlt(target, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
-    } else {
-        SetStretchBltMode(target, HALFTONE);
-        SetBrushOrgEx(target, 0, 0, null_mut());
-        StretchBlt(
-            target,
-            0,
-            0,
-            original.right,
-            original.bottom,
-            dc,
-            0,
-            0,
-            area.right,
-            area.bottom,
-            SRCCOPY,
-        );
-    }
+    render::Surface::frame(dc, area.right, area.bottom, p.dpi, |surface| {
+        let mut c = Canvas {
+            surface,
+            bg,
+            box_bg,
+            fg,
+            muted,
+            blue,
+            line,
+            green,
+            red,
+            controls: vec![],
+            hover: p.hover,
+            down: p.press,
+        };
+        c.rect(Area(0, 0, p.size().0 + 1, p.size().1 + 1), 0, bg);
+        c.header(p);
+        match p.page {
+            Page::General => c.general(p),
+            Page::Widget => c.widget(p),
+            Page::Smart => c.smart(p),
+            Page::Health(i) => c.health(p, i),
+            Page::Accounts => c.accounts(p),
+            Page::Alias => c.editor(p, h),
+            Page::Add => c.add(p),
+            Page::Remove(i) => c.remove(p, i),
+            Page::Hidden => c.hidden(p),
+        }
+        if p.page != Page::Alias {
+            c.footer(p)
+        }
+        p.controls = c.controls;
+    });
+    BitBlt(target, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, last);
     DeleteObject(bmp);
     DeleteDC(dc);
