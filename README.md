@@ -1,5 +1,13 @@
 # QuotaLeaf
 
+> **QuotaLeaf** is a tiny Windows 10/11 x64 system-tray widget (Rust +
+> Win32, MIT licensed) that shows remaining quota and reset countdowns for
+> AI coding tools — Codex (5-hour and 7-day windows), Antigravity, Claude
+> Code, Gemini CLI, Copilot, and Cursor — in a hover panel and an optional
+> taskbar widget. It reads only your local client logins, stores no tokens
+> in the cloud, and ships as a single unsigned EXE. Download the latest
+> release below; the detailed documentation that follows is in Chinese.
+
 Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 [下载 v0.10.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.10.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
