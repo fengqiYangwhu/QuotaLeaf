@@ -245,7 +245,7 @@ pub fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.8.0"}}}"#,
+                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.9.0"}}}"#,
             ),
             (
                 2,
@@ -525,7 +525,7 @@ pub(crate) fn discover(allow_mirror: bool) -> Vec<Row> {
 pub fn demo() -> Vec<Row> {
     [
         ("Codex", "账号 01", 82., 55.),
-        ("Codex", "账号 02", 12., 88.),
+        ("Codex", "账号 02", 8., 88.),
         ("Antigravity", "账号 01 · Gemini", 95., 30.),
         ("Claude Code", "工作", 69., 42.),
     ]
@@ -536,12 +536,12 @@ pub fn demo() -> Vec<Row> {
             n.into(),
             l.into(),
             [
-                Some(Meter(a, now() + if a == 12. { 2880 } else { 8641 })),
+                Some(Meter(a, now() + if index == 1 { 2880 } else { 8641 })),
                 Some(Meter(b, now() + if b == 88. { 421201 } else { 286201 })),
             ],
             ["5h", "7d"],
             format!("demo:{n}:{l}"),
-            a != 12.,
+            index != 1,
             index + 1,
             [0; 2],
         )

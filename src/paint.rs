@@ -1,6 +1,13 @@
 use super::*;
 use windows_sys::Win32::{Graphics::Gdi::*, System::Registry::*};
 pub unsafe fn dark() -> bool {
+    // Preview only. Never change the desktop theme.
+    static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PREVIEW.get_or_init(|| {
+        std::env::args().any(|s| s == "--demo") && std::env::args().any(|s| s == "--dark")
+    }) {
+        return true;
+    }
     let mut value = 1u32;
     RegGetValueW(
         HKEY_CURRENT_USER,
@@ -24,25 +31,6 @@ pub fn mix(a: u32, b: u32, f: f64) -> u32 {
         result |= ((x + (y - x) * f).round() as u32) << shift
     }
     result
-}
-unsafe fn ring(dc: HDC, cx: i32, cy: i32, r: i32, f: f64, col: u32, track: u32, bg: u32) {
-    for y in -r..=r {
-        for x in -r..=r {
-            let dx = x as f64;
-            let dy = y as f64;
-            let radius = r as f64 * 0.79;
-            let opacity = (0.5 + r as f64 * 0.165 - (dx.hypot(dy) - radius).abs()).clamp(0., 1.);
-            if opacity > 0. {
-                let angle = dx.atan2(-dy).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
-                SetPixelV(
-                    dc,
-                    cx + x,
-                    cy + y,
-                    rgb(mix(bg, if angle < f { col } else { track }, opacity)),
-                );
-            }
-        }
-    }
 }
 pub unsafe fn icon(value: Option<i32>) -> HICON {
     let mut bits = [0u8; 4096];
@@ -77,336 +65,336 @@ pub unsafe fn icon(value: Option<i32>) -> HICON {
     }
     CreateIcon(null_mut(), 32, 32, 1, 32, mask.as_ptr(), bits.as_ptr())
 }
+pub fn palette() -> (u32, u32, u32, u32, u32, u32, u32) {
+    if unsafe { dark() } {
+        (
+            0x222427, 0xf6f8fa, 0xb2bbc7, 0x3a3d42, 0x73b8ff, 0x5fdfbc, 0xff968e,
+        )
+    } else {
+        (
+            0xffffff, 0x20242c, 0x596371, 0xe8ebef, 0x0062ce, 0x007259, 0xb13027,
+        )
+    }
+}
+
+pub unsafe fn brand(dc: HDC, x: i32, y: i32, r: i32, bg: u32, track: u32, green: u32, blue: u32) {
+    widget::rings(
+        dc,
+        x,
+        y,
+        r,
+        [Some(78.), Some(53.)],
+        [green, blue],
+        track,
+        bg,
+        None,
+    )
+}
+
+pub(super) fn remaining(row: &data::Row, k: usize, now: i64) -> Option<f64> {
+    let m = row.2[k].as_ref()?;
+    (row.7[k] > 0 || m.1 == 0 || m.1 > now).then_some(m.0)
+}
+fn percentage(v: Option<f64>, cached: bool) -> String {
+    match v {
+        Some(x) if !cached && x < 10. => format!("↓ {}%", x.floor()),
+        Some(x) => format!("{x:.0}%"),
+        None => "—".into(),
+    }
+}
+fn reset_text(row: &data::Row, k: usize, t: i64, pending: bool) -> String {
+    if pending && k == 0 {
+        return if row.7[k] > 0 {
+            "缓存 · 刷新中"
+        } else {
+            "刷新中…"
+        }
+        .into();
+    }
+    if row.7[k] > 0 {
+        return format!("缓存 {}", monitor::age(row.7[k]));
+    }
+    let Some(m) = &row.2[k] else {
+        return "—".into();
+    };
+    if m.1 == 0 {
+        return "—".into();
+    }
+    let dt = m.1 - t;
+    if dt <= 0 {
+        "待刷新".into()
+    } else if dt >= 86400 {
+        format!("{}d {}h", dt / 86400, dt % 86400 / 3600)
+    } else if dt >= 3600 {
+        format!("{}h {}m", dt / 3600, dt % 3600 / 60)
+    } else {
+        format!("{}m", (dt + 59) / 60)
+    }
+}
 pub unsafe fn draw(h: HWND, s: &State) {
     let mut ps: PAINTSTRUCT = zeroed();
     let target = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
+    let scale = if s.dpi <= 120 { 2 } else { 1 };
+    let (w, height) = (rc.right * scale, rc.bottom * scale);
     let dc = CreateCompatibleDC(target);
-    let bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
+    let bmp = CreateCompatibleBitmap(target, w, height);
     let last = SelectObject(dc, bmp);
-    let px = |v: i32| (v * s.dpi + 48) / 96;
-    let night = dark();
-    let (bg, fg, dim, line, blue) = if night {
-        (0x22242b, 0xf6f7fc, 0xadb6c6, 0x373b45, 0x79baff)
+    let px = |n: i32| (n * s.dpi * scale + 48) / 96;
+    let (bg, fg, dim, line, blue, green, red) = palette();
+    let (mint, sky) = if bg == 0xffffff {
+        (0x149c7c, 0x4588e6)
     } else {
-        (0xfafbfe, 0x1a2231, 0x637085, 0xe1e6ee, 0x076ad7)
+        (0x4dd7b0, 0x78aeff)
     };
-    let fill = |r: RECT, c| {
-        let b = CreateSolidBrush(rgb(c));
-        FillRect(dc, &r, b);
-        DeleteObject(b);
+    let box_at = |x: i32, y: i32, width: i32, ht: i32, r: i32, c: u32| {
+        let brush = CreateSolidBrush(rgb(c));
+        let region = CreateRoundRectRgn(
+            px(x),
+            px(y),
+            px(x + width) + 1,
+            px(y + ht) + 1,
+            px(r * 2),
+            px(r * 2),
+        );
+        FillRgn(dc, region, brush);
+        DeleteObject(region);
+        DeleteObject(brush);
     };
-    fill(rc, bg);
+    box_at(0, 0, 396, s.height() + 2, 0, bg);
     SetBkMode(dc, TRANSPARENT as i32);
-    let text = |x, y, w: i32, z: i32, bold: bool, c, txt: &str| {
-        let font = CreateFontW(
-            -px(z),
-            0,
-            0,
-            0,
-            if bold { 600 } else { 400 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, rgb(c));
-        let mut r = RECT {
-            left: px(x),
-            top: px(y - 12),
-            right: px(x + w),
-            bottom: px(y + 12),
+    let text =
+        |x: i32, y: i32, width: i32, size: i32, bold: bool, color: u32, center: bool, txt: &str| {
+            let sym = txt.starts_with(|c: char| ('\u{e700}'..='\u{efff}').contains(&c));
+            let face = if sym {
+                "Segoe MDL2 Assets"
+            } else if txt.is_ascii() || txt.starts_with('↓') {
+                "Segoe UI"
+            } else {
+                "Microsoft YaHei UI"
+            };
+            let font = CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                if bold { 700 } else { 400 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                4,
+                0,
+                wide(face).as_ptr(),
+            );
+            let old = SelectObject(dc, font);
+            SetTextColor(dc, rgb(color));
+            let mut r = RECT {
+                left: px(x),
+                top: px(y - 15),
+                right: px(x + width),
+                bottom: px(y + 15),
+            };
+            DrawTextW(
+                dc,
+                wide(txt).as_ptr(),
+                -1,
+                &mut r,
+                DT_SINGLELINE
+                    | DT_VCENTER
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX
+                    | if center { DT_CENTER } else { 0 },
+            );
+            SelectObject(dc, old);
+            DeleteObject(font);
         };
-        DrawTextW(
-            dc,
-            wide(txt).as_ptr(),
-            -1,
-            &mut r,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-        SelectObject(dc, old);
-        DeleteObject(font);
-    };
-    let divider = |y| {
-        fill(
-            RECT {
-                left: px(18),
-                top: px(y),
-                right: px(377),
-                bottom: px(y) + 1,
-            },
-            line,
-        )
-    };
-    let pill = |hit: Hit, x: i32, y: i32, w: i32, base: u32, default: f64| {
-        let opacity = if hit != Hit::None && s.down == hit {
-            0.28
-        } else if hit != Hit::None && s.hovered == hit {
-            0.16
+    let pill = |hit: Hit, x: i32, cy: i32, width: i32, ht: i32, base: f64| {
+        let alpha = if hit == s.down {
+            0.17
+        } else if hit == s.hovered {
+            0.11
         } else {
-            default
+            base
         };
-        if opacity > 0. {
-            let brush = CreateSolidBrush(rgb(mix(bg, base, opacity)));
-            let half = if matches!(hit, Hit::Alias(_)) { 26 } else { 14 };
-            let region =
-                CreateRoundRectRgn(px(x), px(y - half), px(x + w), px(y + half), px(18), px(18));
-            FillRgn(dc, region, brush);
-            DeleteObject(region);
-            DeleteObject(brush);
+        if alpha > 0. {
+            box_at(x, cy - ht / 2, width, ht, 9, mix(bg, blue, alpha))
         }
     };
-    text(18, 20, 155, 18, true, fg, "QuotaLeaf");
+    let action = |hit: Hit, x: i32, y: i32, width: i32, icon: &str, label: &str, on: bool| {
+        pill(hit, x, y, width, 34, if on { 0.06 } else { 0. });
+        let color = if on || s.hovered == hit { blue } else { dim };
+        let start = x + (width - 21 - label.chars().count() as i32 * 13) / 2;
+        text(start, y, 17, 15, false, color, true, icon);
+        text(start + 21, y, width - 20, 13, false, color, false, label);
+    };
+    brand(dc, px(31), px(29), px(13), bg, line, mint, sky);
+    text(52, 29, 94, 17, true, fg, false, "QuotaLeaf");
+    let model = s.model.replacen("最近会话 · ", "最近 · ", 1);
     text(
-        18,
-        43,
-        168,
-        11,
+        147,
+        29,
+        156,
+        12,
         false,
         dim,
+        false,
         if s.prefs.private {
             "隐私模式"
         } else {
-            &s.model
+            &model
         },
     );
-    let common = s.rows.iter().all(|r| r.3 == ["5h", "7d"]);
-    if common {
-        text(191, 32, 95, 12, false, dim, "5 小时");
-        text(287, 32, 45, 12, false, dim, "7 天");
-    } else {
-        text(191, 32, 110, 12, false, dim, "剩余 / 重置");
-    }
-    pill(
+    action(
         Hit::Pin,
-        328,
-        32,
-        57,
-        blue,
-        if s.pinned { 0.09 } else { 0. },
-    );
-    text(
-        if s.pinned { 338 } else { 344 },
-        32,
-        54,
-        12,
-        true,
-        blue,
+        304,
+        29,
+        78,
+        "\u{e718}",
         if s.pinned { "已固定" } else { "固定" },
+        s.pinned,
     );
+    let common = s.rows.iter().all(|r| r.3 == ["5h", "7d"]);
+    text(20, 65, 172, 12, false, dim, false, "账号");
+    for k in 0..2 {
+        let x = QUOTAS + k * 78 + 39;
+        let label = if common {
+            ["5 小时", "7 天"]
+        } else {
+            ["额度一", "额度二"]
+        };
+        let width = if common { [40, 30] } else { [38, 38] };
+        let start = x - width[k as usize] / 2 - 6;
+        box_at(start, 62, 7, 7, 4, [mint, sky][k as usize]);
+        text(start + 12, 65, 54, 12, false, dim, false, label[k as usize]);
+    }
     let t = data::now();
     for (i, r) in s.rows.iter().skip(s.offset).take(s.visible()).enumerate() {
-        let y = 62 + i as i32 * 65;
-        divider(y);
-        let index = i + s.offset;
+        let y = HEADER + i as i32 * ROW;
+        let cy = y + ROW / 2;
+        let idx = s.offset + i;
+        box_at(18, y, 358, 1, 0, line);
         if r.0 == "QuotaLeaf" {
-            text(18, y + 32, 228, 14, true, fg, &r.1);
-            pill(Hit::Menu, 264, y + 32, 111, blue, 0.09);
-            text(283, y + 32, 96, 13, true, blue, "＋ 添加账号");
+            text(20, cy, 230, 14, true, fg, false, &r.1);
+            pill(Hit::Menu, 260, cy, 112, 34, 0.07);
+            text(260, cy, 112, 13, true, blue, true, "＋ 添加账号");
             continue;
         }
         if s.widget.focus.as_ref() == Some(&r.4) && !s.prefs.private {
-            let b = CreateSolidBrush(rgb(blue));
-            let g = CreateRoundRectRgn(px(5), px(y + 14), px(9), px(y + 51), px(4), px(4));
-            FillRgn(dc, g, b);
-            DeleteObject(g);
-            DeleteObject(b);
+            box_at(5, y + 15, 3, 44, 2, blue);
         }
-        let hit = Hit::Alias(index);
-        let editable = !s.prefs.private && !r.4.is_empty();
         let codex = r.0 == "Codex";
-        let alias = s.aliases[&r.4].as_str().filter(|n| !n.is_empty());
-        if editable && s.hovered == hit {
-            pill(hit, 9, y + 32, if codex { 112 } else { 169 }, blue, 0.)
-        }
-        let label = if s.prefs.private {
-            format!("账号 {:02}", index + 1)
-        } else if let Some(a) = alias {
-            if r.0 == "Antigravity" || (r.0 == "Claude Code" && r.2.iter().all(Option::is_none)) {
-                format!("{a} · {}", r.1.split_once(" · ").map(|t| t.1).unwrap_or(""))
+        let edited = s.hovered == Hit::Alias(idx) && !s.prefs.private;
+        let end = if codex { SWITCH } else { QUOTAS };
+        pill(Hit::Alias(idx), 55, cy, end - 55, 56, 0.);
+        pill(Hit::One(idx), QUOTAS, cy, 158, 56, 0.);
+        let vals = [0, 1].map(|k| remaining(r, k, t));
+        let tones = [0, 1].map(|k| {
+            if r.7[k] > 0 {
+                dim
+            } else if vals[k].is_some_and(|v| v < 10.) {
+                red
             } else {
-                a.to_owned()
+                [mint, sky][k]
             }
+        });
+        widget::rings(dc, px(35), px(cy), px(17), vals, tones, line, bg, None);
+
+        let label = if s.prefs.private {
+            format!("账号 {:02}", idx + 1)
         } else {
-            r.1.clone()
+            r.display(&s.aliases)
         };
-        text(18, y + 21, if codex { 99 } else { 158 }, 15, true, fg, &r.0);
+        let detail =
+            if !s.prefs.private && (r.0 == "Antigravity" || r.2.iter().all(Option::is_none)) {
+                r.1.split_once(" · ")
+                    .map(|(_, detail)| format!("{} · {detail}", r.0))
+            } else {
+                None
+            };
+        text(62, cy - 11, end - 66, 15, true, fg, false, &label);
+        let subtitle = detail.as_deref().unwrap_or(&r.0);
         text(
-            18,
-            y + 44,
-            if codex { 104 } else { 166 },
+            62,
+            cy + 11,
+            end - 66,
             12,
             false,
-            if editable && s.hovered == hit {
-                blue
+            if edited { blue } else { dim },
+            false,
+            if edited {
+                "点击编辑别名"
             } else {
-                dim
+                subtitle
             },
-            &label,
         );
-        if editable {
-            text(
-                if codex { 75 } else { 122 },
-                y + 21,
-                26,
-                13,
-                false,
-                if s.hovered == hit { blue } else { dim },
-                "✎",
-            );
-        }
         if codex {
-            let current = r.4 == s.active;
-            let unknown = s.active.is_empty() || (r.6 == 0 && !current);
-            let c = if current {
-                if night {
-                    0x4ae8bc
-                } else {
-                    0x008566
-                }
-            } else if unknown {
-                dim
+            if !r.4.is_empty() && r.4 == s.active {
+                text(166, cy, 16, 13, false, green, true, "\u{e73e}");
+                text(184, cy, 36, 12, false, green, false, "当前");
+            } else if s.active.is_empty() || r.6 == 0 || r.4.is_empty() {
+                text(SWITCH, cy, 55, 12, false, dim, true, "未知");
             } else {
-                blue
-            };
-            pill(
-                if current || unknown {
-                    Hit::None
-                } else {
-                    Hit::Switch(index)
-                },
-                125,
-                y + 32,
-                51,
-                c,
-                0.09,
-            );
-            text(
-                138,
-                y + 32,
-                42,
-                12,
-                true,
-                c,
-                if current {
-                    "当前"
-                } else if unknown {
-                    "未知"
-                } else {
-                    "切换"
-                },
-            );
+                pill(Hit::Switch(idx), 166, cy, 48, 30, 0.078);
+                text(166, cy, 48, 12, true, blue, true, "切换");
+            }
         }
-        if s.hovered == Hit::One(index) {
-            pill(Hit::One(index), 184, y + 32, 202, blue, 0.08)
-        }
-        let tone = match r.0.as_str() {
-            "Antigravity" => blue,
-            "Claude Code" => {
-                if night {
-                    0xffaf89
-                } else {
-                    0xc95b36
-                }
-            }
-            "Codex" if (i + s.offset) % 2 == 0 => {
-                if night {
-                    0x54dfbc
-                } else {
-                    0x008968
-                }
-            }
-            _ => {
-                if night {
-                    0xb4a1ff
-                } else {
-                    0x7255cf
-                }
-            }
-        };
-        for j in 0..2 {
-            let x = 191 + j as i32 * 96;
-            let (mut val, mut tm, mut frac) = ("—".into(), "—".into(), 0.);
-            if let Some(data::Meter(p, reset)) = r.2[j].as_ref() {
-                let dt = *reset - t;
-                if *reset == 0 || dt > 0 || r.7[j] > 0 {
-                    val = format!("{:.0}%", p);
-                    frac = *p / 100.;
-                }
-                if *reset > 0 {
-                    tm = if dt <= 0 {
-                        "待刷新".into()
-                    } else if dt >= 86400 {
-                        format!("{}d {}h", dt / 86400, dt % 86400 / 3600)
-                    } else if dt >= 3600 {
-                        format!("{}h {}m", dt / 3600, dt % 3600 / 60)
-                    } else {
-                        format!("{}m", (dt + 59) / 60)
-                    };
-                }
-            }
-            if s.monitor.pending(&r.4) && j == 0 {
-                tm = if r.7[j] > 0 {
-                    "缓存 · 刷新中"
-                } else {
-                    "刷新中…"
-                }
-                .into()
-            } else if r.7[j] > 0 {
-                tm = format!("缓存 {}", monitor::age(r.7[j]))
-            }
-            let col = if r.7[j] > 0 {
+        let pending = s.monitor.pending(&r.4);
+        for k in 0..2 {
+            let x = QUOTAS + k as i32 * 78;
+            let val = percentage(vals[k], r.7[k] > 0);
+            let tm = reset_text(r, k, t, pending);
+            let color = if r.7[k] > 0 || vals[k].is_none() {
                 dim
-            } else if frac < 0.10 {
-                if night {
-                    0xff967a
-                } else {
-                    0xd74d34
-                }
+            } else if tones[k] == red {
+                red
             } else {
-                tone
+                fg
             };
-            ring(dc, px(x + 10), px(y + 23), px(10), frac, col, line, bg);
+            if !common {
+                text(x, cy - 20, 78, 11, false, dim, true, r.3[k]);
+            }
             text(
-                x + 26,
-                y + 22,
-                61,
-                16,
+                x,
+                if common { cy - 10 } else { cy },
+                78,
+                18,
                 true,
-                if r.7[j] > 0 { dim } else { fg },
+                color,
+                true,
                 &val,
             );
-            let lower = if common {
-                tm
-            } else {
-                format!("{} · {}", r.3[j], tm)
-            };
-            text(x, y + 44, 98, 12, false, dim, &lower);
+            text(
+                x,
+                if common { cy + 12 } else { cy + 20 },
+                78,
+                12,
+                false,
+                dim,
+                true,
+                &tm,
+            );
         }
     }
-    let footer = s.height() - 42;
-    divider(footer);
+    let footer = s.height() - FOOTER;
+    box_at(0, footer, 394, 1, 0, line);
     let info = if let Some(m) = s.job {
         m.into()
+    } else if !s.notice.is_empty() {
+        s.notice.clone()
     } else if let Hit::One(i) = s.hovered {
         if let Some(r) = s.rows.get(i) {
             if let Some(h) = s.monitor.health.get(&r.4) {
-                format!("{} · {} · 点击刷新此账号", h.status, monitor::age(h.last))
+                format!("{} · {} · 单独刷新", h.status, monitor::age(h.last))
             } else {
                 "点击刷新此账号".into()
             }
         } else {
             String::new()
         }
-    } else if !s.notice.is_empty() {
-        s.notice.clone()
     } else if matches!(s.hovered, Hit::Alias(_)) {
         "点击名称设置别名".into()
     } else if matches!(s.hovered, Hit::Switch(_)) {
@@ -432,9 +420,9 @@ pub unsafe fn draw(h: HWND, s: &State) {
         }
     };
     text(
-        18,
-        footer + 21,
-        248,
+        19,
+        footer + 25,
+        226,
         12,
         false,
         if s.job.is_some() || !s.notice.is_empty() {
@@ -442,30 +430,47 @@ pub unsafe fn draw(h: HWND, s: &State) {
         } else {
             dim
         },
+        false,
         &info,
     );
-    pill(
+    action(
         Hit::Refresh,
-        271,
-        footer + 21,
-        55,
-        blue,
-        if s.busy { 0.09 } else { 0. },
-    );
-    pill(Hit::Menu, 330, footer + 21, 54, blue, 0.);
-    text(
-        if s.busy { 278 } else { 285 },
-        footer + 21,
-        48,
-        13,
-        false,
-        blue,
+        248,
+        footer + 25,
+        70,
+        "\u{e72c}",
         if s.busy { "刷新中" } else { "刷新" },
+        s.busy,
     );
-    text(344, footer + 21, 44, 13, false, blue, "设置");
-    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    action(Hit::Menu, 319, footer + 25, 65, "\u{e713}", "设置", false);
+    if scale == 1 {
+        BitBlt(target, 0, 0, w, height, dc, 0, 0, SRCCOPY);
+    } else {
+        SetStretchBltMode(target, HALFTONE);
+        SetBrushOrgEx(target, 0, 0, null_mut());
+        StretchBlt(
+            target, 0, 0, rc.right, rc.bottom, dc, 0, 0, w, height, SRCCOPY,
+        );
+    }
     SelectObject(dc, last);
     DeleteObject(bmp);
     DeleteDC(dc);
     EndPaint(h, &ps);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_low_and_cached_are_distinct() {
+        let mut row = data::demo().remove(0);
+        row.2[0] = Some(data::Meter(9.8, 100));
+        assert_eq!(percentage(remaining(&row, 0, 90), false), "↓ 9%");
+        assert_eq!(percentage(remaining(&row, 0, 100), false), "—");
+        assert_eq!(reset_text(&row, 0, 100, false), "待刷新");
+        row.7[0] = 85;
+        assert_eq!(remaining(&row, 0, 110), Some(9.8));
+        assert!(reset_text(&row, 0, 110, false).starts_with("缓存"));
+        assert_eq!(percentage(Some(0.), false), "↓ 0%");
+        assert_eq!(percentage(Some(10.), false), "10%");
+    }
 }

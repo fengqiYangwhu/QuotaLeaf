@@ -23,6 +23,11 @@ enum Hit {
     Alias(usize),
     Switch(usize),
 }
+const HEADER: i32 = 84;
+const ROW: i32 = 74;
+const FOOTER: i32 = 50;
+const QUOTAS: i32 = 222;
+const SWITCH: i32 = 163;
 const EDIT: u32 = WM_APP + 4;
 const PICK: u32 = WM_APP + 5;
 const OPEN_MENU: u32 = WM_APP + 6;
@@ -90,7 +95,7 @@ impl State {
         self.rows.len().min(6)
     }
     fn height(&self) -> i32 {
-        104 + 65 * self.visible() as i32
+        HEADER + FOOTER + ROW * self.visible() as i32
     }
     fn scan(&mut self) {
         if self.demo {
@@ -104,31 +109,39 @@ impl State {
         if y < 0 || x < 0 || x >= 394 || y >= self.height() {
             return Hit::None;
         }
-        if y < 62 {
-            return if x >= 318 { Hit::Pin } else { Hit::None };
+        if y < HEADER {
+            return if x >= 303 && (10..49).contains(&y) {
+                Hit::Pin
+            } else {
+                Hit::None
+            };
         }
-        if y >= self.height() - 42 {
+        if y >= self.height() - FOOTER {
             return match x {
-                329.. => Hit::Menu,
-                269.. => Hit::Refresh,
+                318.. => Hit::Menu,
+                248.. => Hit::Refresh,
                 _ if self.rows.len() > self.visible() => Hit::Next,
                 _ => Hit::None,
             };
         }
-        let idx = self.offset + ((y - 62) / 65) as usize;
+        let idx = self.offset + ((y - HEADER) / ROW) as usize;
         let Some(r) = self.rows.get(idx) else {
             return Hit::None;
         };
         if r.0 == "QuotaLeaf" {
             return Hit::Menu;
         }
-        if x >= 184 {
+        if x >= QUOTAS || (10..56).contains(&x) {
             return Hit::One(idx);
         }
-        if !self.prefs.private && x < (if r.0 == "Codex" { 123 } else { 181 }) && !r.4.is_empty() {
+        if !self.prefs.private
+            && x >= 56
+            && x < (if r.0 == "Codex" { SWITCH } else { QUOTAS })
+            && !r.4.is_empty()
+        {
             return Hit::Alias(idx);
         }
-        if (124..184).contains(&x)
+        if (SWITCH..QUOTAS).contains(&x)
             && r.0 == "Codex"
             && r.6 > 0
             && !self.active.is_empty()
@@ -271,7 +284,7 @@ impl State {
         } else {
             (self.anchor.y - height - 8).min(r.bottom - height - 8)
         };
-        let radius = 26 * self.dpi / 96;
+        let radius = 38 * self.dpi / 96;
         let region = CreateRoundRectRgn(0, 0, w + 1, height + 1, radius, radius);
         if SetWindowRgn(h, region, 0) == 0 {
             DeleteObject(region);
@@ -985,12 +998,12 @@ fn main() {
                 local::active()
             },
             model: if demo {
-                "最近会话 · gpt-6.3-astra".into()
+                "最近会话 · GPT-5.4".into()
             } else {
                 local::model()
             },
             aliases: if demo {
-                serde_json::json!({"demo:Codex:账号 01":"工作","demo:Codex:账号 02":"备用"})
+                serde_json::json!({"demo:Codex:账号 01":"工作","demo:Codex:账号 02":"备用","demo:Antigravity:账号 01 · Gemini":"个人"})
             } else {
                 local::aliases()
             },

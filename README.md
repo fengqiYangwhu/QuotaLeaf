@@ -2,11 +2,11 @@
 
 Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
-[下载 v0.8.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.8.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
+[下载 v0.9.0 试用版](https://github.com/fengqiYangwhu/QuotaLeaf/releases/download/v0.9.0/QuotaLeaf.exe) · [版本记录](https://github.com/fengqiYangwhu/QuotaLeaf/releases)
 
-<img src="preview/tray.png" width="394" alt="浅色托盘弹窗，使用合成示例数据">
+<img src="preview/tray.png" width="46%" alt="浅色紧凑列表，使用合成示例数据"> <img src="preview/tray-dark.png" width="46%" alt="深色紧凑列表，使用合成示例数据">
 
-圆环和数字表示**剩余比例**，下方是距离重置的时间。红色表示剩余不足 10%。横线表示没有可用数据。过期的读数显示「待刷新」，不会直接假设额度恢复到 100%。跟随 Windows 应用深浅色。
+每行先显示别名和服务，再按列对齐**剩余额度**和重置倒计时。Codex 外环对应 5 小时，内环对应 7 天。混合不同额度窗口时会分别标注窗口名称。实时额度低于 10% 时显示红色和向下箭头。横线表示没有可用数据。过期的读数显示「待刷新」，不会直接假设额度恢复到 100%。跟随 Windows 应用深浅色。
 
 ## 开始使用
 
@@ -49,7 +49,7 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 <img src="preview/smart.png" width="48%" alt="高级设置"> <img src="preview/health.png" width="48%" alt="模拟账号的授权和刷新详情">
 
 - **只刷一个账号** 在托盘弹窗里点击对应行的任一额度圆环或数字。一个账号有多个模型池时会一起更新。底部「刷新」仍会刷新全部。每次最多同时运行四个查询，完成一个就显示一个。
-- **凭据健康** 打开「设置 → 账号管理」，点击左侧彩色图标。这里可以查看查询结果、授权类型、上次成功、连续失败和下次刷新。部分客户端提供访问令牌到期时间，显示值仅供参考，不能代表订阅到期日或保证可续期。必要时返回账号管理重新授权。没有明确过期信息时，查询失败不会被当成凭据失效。
+- **凭据健康** 打开「设置 → 账号管理」，点击左侧双环。这里可以查看查询结果、授权类型、上次成功、连续失败和下次刷新。部分客户端提供访问令牌到期时间，显示值仅供参考，不能代表订阅到期日或保证可续期。必要时返回账号管理重新授权。没有明确过期信息时，查询失败不会被当成凭据失效。
 - **独立间隔** 详情页可固定为 1、5、15、30 或 60 分钟，优先于自适应策略。「跟随」使用常规设置的全局间隔。间隔从单次查询完成后计算，每 15 秒检查到期任务，不会每 15 秒请求服务。
 - **自适应刷新** 默认开启。剩余非零且低于 15% 时约每分钟查询，重置或令牌到期后提前复查。连续失败时逐步延长至最长 60 分钟。权限受限、授权过期或限流时至少等待 15 分钟。可在「高级」关闭。
 - **断网保留** 每个额度窗口单独保留上次有效值。灰色数字下标有「缓存」和数据年龄，过了重置点也仅作历史参考。缓存不会触发提醒或用作托盘圆环。usage.dpapi 使用 Windows 当前用户的 DPAPI 保护，包含来源标识、显示标签、历史读数和时间，不含访问令牌或刷新令牌。退出程序后删除此文件可清空缓存。除 Codex 外部分服务按客户端位置区分，外部换号后请重新检测，留意缓存可能属于该位置的上一个账号。
@@ -72,8 +72,8 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 <img src="preview/alias.png" width="398" alt="编辑账号别名">
 
-- 点击名称或铅笔设置别名，Enter 保存，Esc 取消，清空恢复默认。Codex 的备注绑定账号 ID，Antigravity 绑定 CLI 配置位置，可选服务绑定配置来源。备注仅保存在本机 aliases.json。
-- 「当前」匹配 CODEX_HOME（默认为 %USERPROFILE%\\.codex）的 auth.json。标题下显示最近更新的未归档用户会话模型，找不到时回退到配置的默认模型。多会话时不一定是前台窗口正在使用的模型。
+- 将鼠标移到名称上可看到编辑提示，点击即可设置别名，Enter 保存，Esc 取消，清空恢复默认。Codex 的备注绑定账号 ID，Antigravity 绑定 CLI 配置位置，可选服务绑定配置来源。备注仅保存在本机 aliases.json。
+- 「当前」匹配 CODEX_HOME（默认为 %USERPROFILE%\\.codex）的 auth.json。标题旁显示最近更新的未归档用户会话模型，找不到时回退到配置的默认模型。多会话时不一定是前台窗口正在使用的模型。
 - 新发现的本机 Codex 直接使用官方登录。检测时不复制刷新令牌。第一次主动切走时，若该账号还没有独立位置，组件会保留仅含访问授权的临时账号，方便继续监控。建议点击「独立登录」授权同一账号以支持续期。
 - 「切换」先查询目标账号验证可用性，然后保存 Windows DPAPI 加密备份、核对当前登录、替换本地 auth.json 并回读验证。只写目标访问数据，刷新令牌留在组件的独立目录。若无法识别本地 ChatGPT 登录则不提供切换。切换影响本地新请求，正在运行的 Codex 实例可能需要重新打开，不会强制重启。可通过托盘菜单恢复之前备份的完整登录。
 - QuotaLeaf 不读写 CC Switch，也不与其他切号器同步选中项。请避免同时用多个工具切换同一份登录。仅有访问令牌的旧账号到期后须更新。「临时授权 · 独立登录」可为原账号重新授权，或者导入同一账号独占的有效登录文件。不要让两个程序共用同一个轮换中的刷新令牌。
@@ -99,7 +99,7 @@ Windows 10/11 x64 托盘额度小窗 · Rust + Win32 · MIT
 
 - 登录配置位于 %LOCALAPPDATA%\\QuotaLeaf。Codex 的标准 auth.json 包含敏感数据，请保护账号目录，不要上传。组件不会上传统计数据或调用切号器。核对模型使用 Windows 自带 SQLite 只读查询模型字段，不读取消息正文。
 - 过往版本已在隔离环境用模拟登录测试初次检测、添加、取消、重复账号、移除和切换。v0.6.0 另用隔离模拟账号验证了独立刷新、离线重启和恢复。真实环境验证了 Codex 和 Antigravity 额度读取、Claude Code 登录状态。没有使用真实账号逐家执行网页登录和切号。Windows 客户端路径和不同服务的登录能力可能随版本变更。
-- Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板。旧版 C# 源码仅供查阅，不参与 Rust 构建。
+- Windows 下安装稳定版 Rust，运行 build.cmd 或 cargo build --release --locked。测试用 cargo test --release --locked。添加 --demo 可查看示例面板，--demo --dark 可预览深色界面。旧版 C# 源码仅供查阅，不参与 Rust 构建。
 
 交互参考 [CodexBar](https://github.com/steipete/CodexBar)、[Cockpit Tools](https://github.com/jlcodes99/cockpit-tools)、[CC Switch](https://github.com/farion1231/cc-switch)。仅在用户操作时切换本地账号，不做自动路由。
 

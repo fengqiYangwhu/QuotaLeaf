@@ -349,7 +349,7 @@ fn value(row: &Row, k: usize, now: i64) -> Option<f64> {
     let m = row.2[k].as_ref()?;
     (row.7[k] == 0 && (m.1 == 0 || m.1 > now)).then_some(m.0)
 }
-unsafe fn rings(
+pub(super) unsafe fn rings(
     dc: HDC,
     cx: i32,
     cy: i32,

@@ -541,7 +541,7 @@ pub unsafe fn alias(owner: HWND, provider: &str, initial: &str) -> Option<String
     }
 }
 unsafe fn show(owner: HWND, p: &mut Panel) -> isize {
-    let style = WS_POPUP | DS_CENTER as u32;
+    let style = WS_POPUP | WS_CLIPCHILDREN | DS_CENTER as u32;
     let mut template = vec![
         style as u16,
         (style >> 16) as u16,
@@ -616,7 +616,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
                 ht,
                 SWP_SHOWWINDOW,
             );
-            let region = CreateRoundRectRgn(0, 0, wd + 1, ht + 1, px(32), px(32));
+            let region = CreateRoundRectRgn(0, 0, wd + 1, ht + 1, px(38), px(38));
             if SetWindowRgn(h, region, 1) == 0 {
                 DeleteObject(region);
             }
@@ -663,7 +663,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
                     0,
                     wide("Microsoft YaHei UI").as_ptr(),
                 );
-                p.brush = CreateSolidBrush(rgb(if paint::dark() { 0x282b35 } else { 0xffffff }));
+                p.brush = CreateSolidBrush(rgb(if paint::dark() { 0x222427 } else { 0xffffff }));
                 SendMessageW(edit, WM_SETFONT, p.font as usize, 1);
                 SendMessageW(edit, 0x00c5, 32, 0);
                 SendMessageW(edit, 0x00b1, 0, -1);
@@ -716,8 +716,8 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
         WM_CTLCOLOREDIT => {
             let dc = w as HDC;
             let night = paint::dark();
-            SetBkColor(dc, rgb(if night { 0x282b35 } else { 0xffffff }));
-            SetTextColor(dc, rgb(if night { 0xf2f4fa } else { 0x1f2839 }));
+            SetBkColor(dc, rgb(if night { 0x222427 } else { 0xffffff }));
+            SetTextColor(dc, rgb(if night { 0xf6f8fa } else { 0x20242c }));
             return p.brush as isize;
         }
         WM_PAINT => {
@@ -729,6 +729,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: usize, l: isize) -> isi
         WM_COMMAND => match w as u16 {
             1 => a = Action::Save,
             2 => a = Action::Close,
+            101 if w >> 16 == 0x300 => {
+                InvalidateRect(h, null(), 0);
+                return 1;
+            }
             _ => return 0,
         },
         WM_MOUSEWHEEL if matches!(p.page, Page::Accounts | Page::Hidden | Page::Widget) => {
@@ -943,7 +947,11 @@ impl Canvas {
             Area(422, y - 11, 40, 23),
             12,
             if on {
-                self.green
+                if self.box_bg == 0xffffff {
+                    0x149c7c
+                } else {
+                    0x22ad87
+                }
             } else {
                 mix(self.line, self.muted, 0.3)
             },
@@ -959,7 +967,7 @@ impl Canvas {
                 Area(x + 3 + i * (w - 6) / n, y + 3, (w - 6) / n, 28),
                 *a,
                 label,
-                if *sel { self.blue } else { self.muted },
+                if *sel { self.fg } else { self.muted },
                 if *sel { self.box_bg } else { self.line },
                 12,
             )
@@ -967,18 +975,21 @@ impl Canvas {
     }
     unsafe fn header(&mut self, p: &Panel) {
         let width = p.size().0;
-        if p.page == Page::Alias {
-            self.label(185, 38, 144, 13, 500, self.muted, true, &p.provider);
-        }
-        self.rect(Area(24, 22, 32, 32), 11, mix(self.bg, self.green, 0.14));
-        self.rect(Area(31, 29, 18, 18), 10, self.green);
-        self.rect(Area(35, 33, 10, 10), 6, self.bg);
-        self.rect(Area(44, 28, 7, 7), 4, self.blue);
+        paint::brand(
+            self.dc,
+            self.px(38),
+            self.px(37),
+            self.px(14),
+            self.bg,
+            self.line,
+            self.green,
+            self.blue,
+        );
         self.label(
-            67,
+            60,
             37,
             214,
-            19,
+            17,
             700,
             self.fg,
             false,
@@ -993,7 +1004,7 @@ impl Canvas {
             Action::Close,
             "×",
             self.muted,
-            self.line,
+            self.bg,
             19,
         );
         if p.page != Page::Alias {
@@ -1227,7 +1238,7 @@ impl Canvas {
         self.toggle(
             184,
             "隐私模式",
-            "隐藏别名、模型与托盘读数，暂停通知",
+            "隐藏别名、模型、小组件和托盘读数，暂停通知",
             p.prefs.private,
             Action::Private,
         );
@@ -1282,7 +1293,7 @@ impl Canvas {
             29,
             429,
             449,
-            "在「账号管理」点击左侧图标，查看授权状态或单独设置刷新。",
+            "在「账号管理」点击左侧双环，查看授权状态或单独设置刷新。",
         );
     }
     unsafe fn health(&mut self, p: &Panel, i: usize) {
@@ -1475,7 +1486,7 @@ impl Canvas {
             Action::Page(Page::Add),
             "＋ 添加账号",
             0xffffff,
-            0x1673eb,
+            0x0062ce,
             13,
         );
         self.rect(Area(24, 125, 460, 295), 15, self.box_bg);
@@ -1514,30 +1525,36 @@ impl Canvas {
             if i > p.first {
                 self.rect(Area(39, y, 430, 1), 0, self.line)
             }
-            let tone = if r.0 == "Antigravity" {
-                self.blue
-            } else if r.0 == "Codex" {
-                self.green
+            let detail = Action::Page(Page::Health(i));
+            self.controls.push((Area(28, y + 4, 48, 51), detail));
+            let bg = if self.hover == detail {
+                mix(self.box_bg, self.blue, 0.10)
             } else {
-                0x9672e9
+                self.box_bg
             };
-            self.rect(Area(38, y + 13, 34, 34), 11, mix(self.box_bg, tone, 0.12));
-            self.label(
-                38,
-                y + 30,
-                34,
-                15,
-                700,
-                tone,
-                true,
-                &r.0.chars().next().unwrap_or('?').to_string(),
+            self.rect(Area(33, y + 8, 44, 44), 12, bg);
+            let now = data::now();
+            let vals = [0, 1].map(|k| paint::remaining(r, k, now));
+            let tones = [0, 1].map(|k| {
+                if r.7[k] > 0 {
+                    self.muted
+                } else if vals[k].is_some_and(|v| v < 10.) {
+                    self.red
+                } else {
+                    [self.green, self.blue][k]
+                }
+            });
+            widget::rings(
+                self.dc,
+                self.px(55),
+                self.px(y + 30),
+                self.px(17),
+                vals,
+                tones,
+                self.line,
+                bg,
+                None,
             );
-            self.controls
-                .push((Area(28, y + 4, 48, 51), Action::Page(Page::Health(i))));
-            if self.hover == Action::Page(Page::Health(i)) {
-                self.rect(Area(38, y + 13, 34, 34), 11, mix(self.box_bg, tone, 0.23));
-                self.label(38, y + 30, 34, 17, 600, tone, true, "›");
-            }
             let editable = !p.prefs.private && !r.4.is_empty();
             let name = if p.prefs.private {
                 format!("账号 {:02}", i + 1)
@@ -1551,11 +1568,22 @@ impl Canvas {
                     mix(self.box_bg, self.blue, 0.09),
                 )
             }
-            self.title(83, y + 20, 147, &name);
+            self.title(
+                83,
+                y + 20,
+                if self.hover == Action::Rename(i) {
+                    122
+                } else {
+                    162
+                },
+                &name,
+            );
             if editable {
                 self.controls
                     .push((Area(77, y + 5, 171, 49), Action::Rename(i)));
-                self.hint(229, y + 20, 20, "✎");
+                if self.hover == Action::Rename(i) {
+                    self.label(209, y + 20, 36, 12, 500, self.blue, true, "编辑")
+                }
             }
             let active = !r.4.is_empty() && r.4 == p.active;
             let linked = r.4.contains(":local-") || (r.0 == "Codex" && r.6 == 0);
@@ -1851,11 +1879,30 @@ impl Canvas {
             );
         }
     }
-    unsafe fn editor(&mut self) {
-        self.hint(25, 71, 356, "只在本机显示，留空可恢复默认名称。");
+    unsafe fn editor(&mut self, p: &Panel, h: HWND) {
+        self.label(
+            25,
+            71,
+            345,
+            13,
+            500,
+            self.muted,
+            false,
+            &format!("{}  ·  仅在本机显示", p.provider),
+        );
         self.rect(Area(24, 91, 350, 48), 12, self.blue);
         self.rect(Area(26, 93, 346, 44), 10, self.box_bg);
-        self.hint(26, 160, 347, "最多 32 个字符");
+        self.hint(26, 158, 263, "留空可恢复默认名称");
+        self.label(
+            300,
+            158,
+            72,
+            12,
+            500,
+            self.muted,
+            true,
+            &format!("{} / 32", GetWindowTextLengthW(GetDlgItem(h, 101))),
+        );
         self.button(
             Area(199, 186, 80, 36),
             Action::Close,
@@ -1869,7 +1916,7 @@ impl Canvas {
             Action::Save,
             "保存",
             0xffffff,
-            0x1673eb,
+            0x0062ce,
             13,
         );
     }
@@ -1888,9 +1935,9 @@ impl Canvas {
                     "未找到已选账号，请重新选择或恢复默认"
                 }
                 Page::Widget => "外环 5 小时 · 内环 7 天 · 其他服务按实际额度显示",
-                Page::General => "更改自动保存",
-                Page::Accounts if p.prefs.private => "隐私模式 · 点击左侧图标查看凭据与刷新",
-                Page::Accounts => "点击左侧图标查看凭据与刷新，点名称改备注",
+                Page::General => "更改将自动保存",
+                Page::Accounts if p.prefs.private => "隐私模式 · 点双环查看凭据与刷新",
+                Page::Accounts => "点双环查看凭据与刷新，点名称编辑别名",
                 Page::Health(_) => "到期时间仅供参考，重新授权请返回账号管理",
                 Page::Add => "未安装客户端时可先查看官方安装指引",
                 _ => "",
@@ -1955,7 +2002,7 @@ impl Canvas {
                 Action::Save,
                 "完成",
                 0xffffff,
-                0x1673eb,
+                0x0062ce,
                 13,
             ),
         }
@@ -1973,14 +2020,11 @@ unsafe fn draw(h: HWND, p: &mut Panel) {
     area.bottom *= scale;
     let bmp = CreateCompatibleBitmap(target, area.right, area.bottom);
     let last = SelectObject(dc, bmp);
-    let (bg, box_bg, fg, muted, blue, line, green, red) = if paint::dark() {
-        (
-            0x1b1e25, 0x282b35, 0xf3f6ff, 0xb1bbd0, 0x71b5ff, 0x353a46, 0x3ccea3, 0xff8585,
-        )
+    let (box_bg, fg, muted, line, blue, green, red) = paint::palette();
+    let bg = if box_bg == 0xffffff {
+        0xf4f5f7
     } else {
-        (
-            0xf3f5fa, 0xffffff, 0x182339, 0x627088, 0x1469dc, 0xe4e9f2, 0x0aa682, 0xcd3648,
-        )
+        0x191a1c
     };
     let mut c = Canvas {
         dc,
@@ -2008,7 +2052,7 @@ unsafe fn draw(h: HWND, p: &mut Panel) {
         Page::Smart => c.smart(p),
         Page::Health(i) => c.health(p, i),
         Page::Accounts => c.accounts(p),
-        Page::Alias => c.editor(),
+        Page::Alias => c.editor(p, h),
         Page::Add => c.add(p),
         Page::Remove(i) => c.remove(p, i),
         Page::Hidden => c.hidden(p),
