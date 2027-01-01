@@ -1,0 +1,93 @@
+html,body,#root{height:100%;overflow:hidden}
+body{background:#f3f6fa}
+@media(prefers-color-scheme:dark){body{background:#1d2533}}
+.native{display:block;min-height:0;background:var(--bg);height:100%;user-select:none}
+.native .window{
+  animation:none;backdrop-filter:none;width:100%;height:100%;box-shadow:none;
+  border:0;border-radius:0;max-height:none
+}
+.native .panel{
+  background:linear-gradient(150deg,#f9fbff 5%,#eff5fc 85%,#eaf6f6);
+  display:flex;overflow:hidden;--gap:19px;--measure:22.5%
+}
+.native.dark .panel{background:linear-gradient(145deg,#202c3d,#18202f 80%,#182b33)}
+.native .panelHead{padding:15px 14px 15px 19px;gap:7px}
+.native .panelHead h1{flex-shrink:0}
+.native .panelHead small{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.75rem}
+.native .actions{flex-shrink:0;gap:1px}
+.native .list{flex:1;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.native .account{min-height:80px;grid-template-columns:55px minmax(0,1fr) var(--measure) var(--measure)}
+.native .account.hero{
+  grid-template-columns:33% 33.5% 33.5%;flex-shrink:0;margin:0 12px 5px;
+  padding:13px 13px 17px;row-gap:8px
+}
+.native .hero .line{gap:8px}
+.native .hero .alias{font-size:1.125rem}
+.native .hero .amount{gap:6px}
+.native .hero .digit{font-size:2rem}
+.native .hero .ringButton .rings{width:100px;height:100px}
+.native .hero .amount small{font-size:.75rem}
+.native .hero .service{flex-shrink:0;max-width:34%;margin:0;font-size:.8125rem}
+.native .list .ringButton .rings{width:43px}
+.native .list .digit{font-size:1.375rem}
+.native .list .amount small{font-size:.75rem}
+.native .columns{padding-top:12px;padding-bottom:3px}
+.native .panelHead+.columns{padding-top:4px}
+.native .list .account+.account:before{left:67px}
+.native .list .alias{font-size:1rem}
+.native .amount .legend,.native .amount small{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.native .list .amount{gap:3px}
+.native .list .amount:has(.legend) small{font-size:.6875rem}
+.native .list .account.highlighted{background:var(--wash)}
+.native .hero.highlighted{box-shadow:0 0 0 1px color-mix(in srgb,var(--brand) 40%,transparent)}
+.native .list .issue{font-size:.6875rem;margin-top:2px;overflow:hidden;max-width:100%;display:block;text-overflow:ellipsis}
+.native .hero .issue{margin-left:4px;font-size:.75rem}
+.native .hero .info{max-width:100%}
+.native footer{padding:8px 12px;gap:4px}
+.native footer button{padding:8px 7px;flex-shrink:0}
+.native .settings{background:linear-gradient(165deg,#edf4fc,#e1edfa 64%,#e2f3f3)}
+.native.dark .settings{background:linear-gradient(155deg,#202e44,#142032 65%,#183338)}
+.native .settings .content{padding-top:0}
+.native .settings .pageTitle{
+  background:var(--bg);position:sticky;top:0;z-index:2;
+  margin:0 -8px 13px;padding:19px 7px 6px
+}
+.native .settings .pageTitle .icon{margin-left:auto}
+.native .settings .pageTitle .icon:hover{background:var(--hover);color:var(--danger)}
+.native .settings .brand,.native .settings .pageTitle{cursor:move}
+.native .settings .accountToolbar{margin-top:6px}
+.native .widgets h3{margin-top:14px}
+.native .widgets .field{min-height:46px;padding-block:7px}
+.native .widgets .styles{margin-bottom:14px}
+.native .widgets .styles button{padding-block:8px}
+.native .widgets .group+.group{margin-top:12px}
+.native .toast{bottom:53px;max-width:calc(100% - 24px);border-radius:16px;overflow-wrap:anywhere;padding:8px 13px}
+.native .toast.error{background:#8a2929}
+.native .settings+.toast{bottom:16px}
+.native .sheet{overflow-wrap:anywhere}
+.native .sheet .field>span{max-width:65%;text-align:right}
+.native dialog{max-height:95vh}
+.native .sheet .owner .badge{max-width:48%;white-space:normal;overflow-wrap:anywhere}
+.native .erase{display:flex;align-items:center;gap:8px;margin:16px auto;font-size:.8125rem;cursor:pointer}
+.native .erase input{accent-color:var(--danger)}
+.native .field:focus-visible{outline-offset:-3px}
+.native .empty{min-height:172px;place-content:center}
+.native .content,.native .list,dialog{scrollbar-color:var(--rule) transparent;scrollbar-width:thin}
+@media(max-width:380px){
+  .native .panel{--gap:12px}
+  .native .panelHead{padding-inline:10px}
+  .native .panelHead small{display:none}
+  .native .privacy{padding:0;width:30px;justify-content:center}
+  .native .account{grid-template-columns:45px minmax(0,1fr) var(--measure) var(--measure)}
+  .native .list .ringButton .rings{width:37px}
+  .native .list .amount small{font-size:.6875rem}
+  .native .hero .ringButton .rings{width:80px;height:80px}
+  .native footer{padding-inline:4px;gap:2px}
+  .native footer button{padding-inline:5px}
+}
+@media(prefers-contrast:more){
+  .native{--secondary:var(--ink);--sub:var(--ink);--rule:#57667c}
+}
+@media(prefers-reduced-transparency:reduce){
+  .native .panel,.native .settings,.native .group{background:var(--bg)}
+}

@@ -1,0 +1,18 @@
+.panel.compactPanel{width:min(366px,100%);border-radius:19px;font-variant-numeric:tabular-nums}
+.compactPanel .panelHead{padding:5px 13px}
+.compactPanel h1{font-size:16px}
+.compactPanel small,.compactPanel .cached{color:var(--secondary)}
+.compactRow{display:grid;grid-template-columns:40px minmax(0,1fr) 28% 28%;gap:2px;min-height:57px;margin:0 6px;padding:0 7px;text-align:left}
+.compactWrap{position:relative}
+.compactWrap+.compactWrap{border-top:1px solid var(--rule)}
+.compactRow{width:calc(100% - 12px)}
+.miniSwap{position:absolute;top:7px;left:30%;padding:3px 10px;color:var(--blue);background:var(--solid);opacity:0;pointer-events:none;font-size:12px}
+.compactWrap:hover .miniSwap,.compactWrap:focus-within .miniSwap{opacity:1;pointer-events:auto}
+.compactRow b,.compactRow small{display:block;overflow:hidden;text-overflow:ellipsis}
+.compactRow small,.compactPanel footer span{font-size:11px}
+.compactRow span{min-width:0}
+.compactRow span+span{text-align:center}
+.compactRow small:first-child{display:inline;margin-right:6px}
+.compactRow strong{font-size:17px;font-weight:600}
+.compactRow .low{color:var(--danger)}
+.compactPanel footer{padding:0 10px;color:var(--blue)}

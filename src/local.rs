@@ -187,7 +187,7 @@ fn replace(home: &Path, store: &Path, expected: &str, after: &str, bytes: &[u8])
     }
     Ok(())
 }
-pub fn switch(i: usize, expected: &str, after: &str) -> Outcome<()> {
+pub fn switch(i: usize, expected: &str, after: &str) -> Outcome<data::Row> {
     if expected == after || after.is_empty() {
         return Err("请先登录目标账号");
     }
@@ -245,7 +245,8 @@ pub fn switch(i: usize, expected: &str, after: &str) -> Outcome<()> {
             let _ = fs::remove_file(record);
         }
     }
-    result
+    result?;
+    Ok(data::codex_profile(&limits, after, i, renewable(&auth)))
 }
 pub fn restore(expected: &str) -> Outcome<()> {
     let encrypted =

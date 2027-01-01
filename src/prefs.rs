@@ -9,6 +9,8 @@ pub struct Prefs {
     pub interval: u32,
     pub adaptive: bool,
     pub private: bool,
+    pub cache: bool,
+    pub theme: &'static str,
     pub updates: bool,
     pub rates: Value,
     pub low: bool,
@@ -16,6 +18,13 @@ pub struct Prefs {
     pub ring: usize,
     pub widget: bool,
     pub focus_layout: bool,
+    pub mini: bool,
+    pub click_only: bool,
+    pub dwell: u32,
+    pub time_style: &'static str,
+    pub economy: bool,
+    pub avoid_icons: bool,
+    pub pools: Value,
     pub style: usize,
     pub selection: Vec<String>,
     pub shift: i32,
@@ -34,12 +43,35 @@ impl Prefs {
         };
         Self {
             focus_layout: v["layout"] == "focus",
+            mini: v["mini"] == true,
+            click_only: v["clickOnly"] == true,
+            dwell: match v["dwell"].as_u64() {
+                Some(n @ (200 | 400 | 600 | 800)) => n as u32,
+                _ => 400,
+            },
+            time_style: match v["timeStyle"].as_str() {
+                Some("clock") => "clock",
+                _ => "countdown",
+            },
+            economy: v["economy"] == true,
+            avoid_icons: v["avoidIcons"] != false,
+            pools: if v["pools"].is_object() {
+                v["pools"].clone()
+            } else {
+                json!({})
+            },
             widget: v["widget"].as_bool().unwrap_or(v["dual"] == true),
             style: v["style"].as_u64().filter(|x| *x < 6).unwrap_or(1) as usize,
             selection: strings("selection"),
             shift: v["shift"].as_i64().unwrap_or(0).clamp(0, 8000) as i32,
             adaptive: v["adaptive"] != false,
             private: v["private"] == true,
+            cache: v["cache"] != false,
+            theme: match v["theme"].as_str() {
+                Some("深色") => "深色",
+                Some("浅色") => "浅色",
+                _ => "系统",
+            },
             updates: v["updates"] == true,
             rates: if v["rates"].is_object() {
                 v["rates"].clone()
@@ -65,11 +97,33 @@ impl Prefs {
         Self::parse(&data::read(data::root().join("preferences.json")))
     }
     pub fn save(&self) -> local::Outcome<()> {
-        let value = json!({"layout":if self.focus_layout{"focus"}else{"list"},"widget":self.widget,"style":self.style,"selection":self.selection,"shift":self.shift,"adaptive":self.adaptive,"private":self.private,"updates":self.updates,"rates":self.rates,"interval":self.interval,"low":self.low,"recovered":self.recovered,"ring":self.ring,"order":self.order,"removed":self.removed});
+        let value = json!({
+            "layout": if self.focus_layout { "focus" } else { "list" },
+            "mini":self.mini, "clickOnly":self.click_only,
+            "dwell":self.dwell, "timeStyle":self.time_style, "economy":self.economy,
+            "pools":self.pools,"avoidIcons":self.avoid_icons,
+            "theme":self.theme, "cache":self.cache, "widget":self.widget, "style":self.style,
+            "selection":self.selection,"shift":self.shift,"adaptive":self.adaptive,
+            "private":self.private,"updates":self.updates,"rates":self.rates,
+            "interval":self.interval,"low":self.low,"recovered":self.recovered,
+            "ring":self.ring,"order":self.order,"removed":self.removed
+        });
         local::write_atomic(
             &data::root().join("preferences.json"),
             &serde_json::to_vec_pretty(&value).unwrap(),
         )
+    }
+    pub fn pool_index(&self, rows: &[Row], i: usize, surface: &str) -> usize {
+        let r = &rows[i];
+        if r.0 != "Antigravity" {
+            return i;
+        }
+        let Some(wanted) = self.pools[&r.4][surface].as_str().filter(|s| !s.is_empty()) else {
+            return i;
+        };
+        rows.iter()
+            .position(|v| v.4 == r.4 && v.pool() == wanted)
+            .unwrap_or(i)
     }
     pub fn sort(&self, rows: &mut Vec<Row>) {
         rows.retain(|r| !self.removed.contains(&r.uid()));
@@ -106,6 +160,16 @@ impl Prefs {
     }
 }
 impl Row {
+    pub fn pool(&self) -> &str {
+        if self.0 != "Antigravity" {
+            return "";
+        }
+        self.1
+            .split_once(" · ")
+            .map(|(_, p)| p)
+            .filter(|p| *p != "查询失败")
+            .unwrap_or("")
+    }
     pub fn uid(&self) -> String {
         if self.0 == "Codex" && self.6 > 0 {
             format!("codex-{}", self.6)
@@ -183,6 +247,9 @@ pub struct Alerts {
     seen: Value,
 }
 impl Alerts {
+    pub fn empty() -> Self {
+        Self { seen: json!({}) }
+    }
     pub fn load() -> Self {
         let mut seen = data::read(path());
         if !seen.is_object() {
@@ -319,6 +386,42 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn distinct_pool_choices_survive_reordering_and_missing_model() {
+        let mut rows = data::demo();
+        let mut second = rows[2].clone();
+        second.1 = "账号 01 · Argon".into();
+        let mut p = Prefs::parse(&json!({}));
+        p.pools[&second.4] = json!({"mini":"Argon","widget":"Gemini"});
+        rows.push(second);
+        assert_eq!(p.pool_index(&rows, 2, "mini"), 4);
+        assert_eq!(p.pool_index(&rows, 2, "widget"), 2);
+        rows.swap(2, 4);
+        assert_eq!(p.pool_index(&rows, 2, "widget"), 4);
+        rows.pop();
+        assert_eq!(p.pool_index(&rows, 2, "widget"), 2);
+        assert_eq!(p.pools[&rows[2].4]["widget"], "Gemini");
+    }
+    #[test]
+    fn open_trigger_and_panel_style_are_independent() {
+        let old = Prefs::parse(&json!({"layout":"focus"}));
+        assert_eq!(old.time_style, "countdown");
+        assert_eq!(
+            Prefs::parse(&json!({"timeStyle":"auto"})).time_style,
+            "countdown"
+        );
+        assert_eq!(
+            Prefs::parse(&json!({"timeStyle":"clock"})).time_style,
+            "clock"
+        );
+        assert!(!old.mini && !old.click_only && old.focus_layout);
+        for mini in [false, true] {
+            for click in [false, true] {
+                let p = Prefs::parse(&json!({"mini":mini,"clickOnly":click}));
+                assert_eq!((p.mini, p.click_only), (mini, click));
+            }
+        }
+    }
+    #[test]
     fn once_per_window_and_ignore_stale() {
         let mut a = Alerts { seen: json!({}) };
         assert_eq!(a.advance("a", &Meter(10., 100), 1), None);
@@ -335,6 +438,11 @@ mod tests {
         let rows = data::demo();
         let old = Prefs::parse(&json!({"interval":15}));
         assert!(old.adaptive && !old.private && !old.updates);
+        assert!(old.cache);
+        assert_eq!(old.theme, "系统");
+        let custom = Prefs::parse(&json!({"theme":"深色","cache":false}));
+        assert_eq!(custom.theme, "深色");
+        assert!(!custom.cache);
         let p = Prefs::parse(&json!({"private":true,"rates":{"id":5}}));
         assert_eq!(p.rates["id"], 5);
         assert!(p.tray_value(&rows, &rows[0].4, data::now()).is_none());

@@ -1,0 +1,22 @@
+{
+  "name": "quotaleaf-preview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "test": "node --experimental-strip-types --test tests.mjs",
+    "test:ui": "node --experimental-strip-types test-ui.cjs"
+  },
+  "dependencies": {
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "lucide-react": "0.562.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.3",
+    "@types/react": "19.2.13",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3"
+  }
+}

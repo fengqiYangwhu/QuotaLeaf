@@ -132,6 +132,19 @@ fn reset_text(row: &data::Row, k: usize, t: i64, pending: bool) -> String {
     }
 }
 pub unsafe fn draw(h: HWND, s: &State) {
+    let mut dirty = zeroed();
+    if s.mini_open {
+        GetUpdateRect(h, &mut dirty, 0);
+    }
+    buffered(h, s.dpi, |v| {
+        if s.mini_open {
+            mini::paint(v, s, dirty.top)
+        } else {
+            popup(v, s)
+        }
+    });
+}
+pub unsafe fn buffered(h: HWND, dpi: i32, draw: impl FnMut(&render::Surface)) {
     let mut ps = zeroed();
     let target = BeginPaint(h, &mut ps);
     let mut rc = zeroed();
@@ -139,7 +152,7 @@ pub unsafe fn draw(h: HWND, s: &State) {
     let dc = CreateCompatibleDC(target);
     let bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
     let last = SelectObject(dc, bmp);
-    render::Surface::frame(dc, rc.right, rc.bottom, s.dpi, |v| popup(v, s));
+    render::Surface::frame(dc, rc.right, rc.bottom, dpi, draw);
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, last);
     DeleteObject(bmp);
@@ -368,7 +381,19 @@ unsafe fn popup(v: &render::Surface, s: &State) {
         let pending = s.monitor.pending(&r.4);
         for k in 0..2 {
             let val = percentage(vals[k], r.7[k] > 0);
-            let tm = reset_text(r, k, t, pending);
+            let tm = if s.prefs.time_style == "clock" && r.7[k] == 0 && !pending {
+                r.2[k]
+                    .as_ref()
+                    .filter(|m| m.1 > t)
+                    .and_then(|m| mini::stamp(m.1))
+                    .map(|mut text| {
+                        text.truncate(11);
+                        text
+                    })
+                    .unwrap_or_else(|| reset_text(r, k, t, pending))
+            } else {
+                reset_text(r, k, t, pending)
+            };
             let c = if r.7[k] > 0 || vals[k].is_none() {
                 dim
             } else if tones[k] == red {

@@ -1,13 +1,22 @@
 #![windows_subsystem = "windows"]
+mod avoid;
 mod connect;
 mod data;
 mod dialog;
+mod dismiss;
+mod events;
+mod hover;
 mod local;
+mod mini;
 mod monitor;
 mod panels;
 mod prefs;
 mod render;
+mod traymenu;
 mod update;
+mod webbridge;
+mod webhost;
+mod webwindow;
 mod widget;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -156,7 +165,14 @@ impl Layout {
 const EDIT: u32 = WM_APP + 4;
 const PICK: u32 = WM_APP + 5;
 const OPEN_MENU: u32 = WM_APP + 6;
-static JOB: Mutex<Option<local::Outcome<&'static str>>> = Mutex::new(None);
+const HOVER_TIMER: usize = 13;
+const MODEL_READY: u32 = WM_APP + 7;
+static MODEL: Mutex<Option<(String, String)>> = Mutex::new(None);
+struct Completion {
+    message: &'static str,
+    verified: Option<data::Row>,
+}
+static JOB: Mutex<Option<local::Outcome<Completion>>> = Mutex::new(None);
 
 mod http;
 mod paint;
@@ -180,9 +196,20 @@ fn wide(s: &str) -> Vec<u16> {
 const TRAY: u32 = WM_APP + 1;
 const DONE: u32 = WM_APP + 2;
 const LOGGED: u32 = WM_APP + 3;
-static RESULT: Mutex<std::collections::VecDeque<(String, Vec<data::Row>, i64)>> =
+static RESULT: Mutex<std::collections::VecDeque<monitor::Reading>> =
     Mutex::new(std::collections::VecDeque::new());
 struct State {
+    popup: traymenu::Popup,
+    events: events::Events,
+    listening: bool,
+    web: webwindow::Browser,
+    hover: Option<hover::Hover>,
+    mini_open: bool,
+    mini_page: usize,
+    mini_label_due: Option<i64>,
+    notice_error: bool,
+    privacy_override: Option<bool>,
+    reading_model: bool,
     widget: widget::Bar,
     monitor: monitor::Monitor,
     rows: Vec<data::Row>,
@@ -216,6 +243,13 @@ struct State {
 }
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 impl State {
+    fn dark(&self) -> bool {
+        match self.prefs.theme {
+            "深色" => true,
+            "浅色" => false,
+            _ => unsafe { paint::dark() },
+        }
+    }
     fn visible(&self) -> usize {
         self.rows.len().min(6)
     }
@@ -235,10 +269,82 @@ impl State {
             return;
         }
         self.active = local::active();
-        self.model = local::model();
         self.last_scan = Instant::now();
     }
+    fn request_model(&mut self, h: HWND) {
+        if self.demo
+            || self.mini_open
+            || self.events.sleeping()
+            || self.reading_model
+            || self.prefs.private
+            || !self.shown
+            || self.web.settings()
+        {
+            return;
+        }
+        self.reading_model = true;
+        let handle = h as usize;
+        let account = self.active.clone();
+        thread::spawn(move || {
+            let value = local::model();
+            *MODEL.lock().unwrap() = Some((account, value));
+            unsafe {
+                PostMessageW(handle as HWND, MODEL_READY, 0, 0);
+            }
+        });
+    }
+    unsafe fn rescan(&mut self, h: HWND) {
+        if self.demo || self.job.is_some() || self.events.sleeping() {
+            return;
+        }
+        let previous = self.active.clone();
+        self.scan();
+        if previous != self.active {
+            self.model.clear();
+            self.hovered = Hit::None;
+            self.down = Hit::None;
+            self.update_icon(false);
+            self.monitor.login_changed(&self.active, data::now());
+            self.schedule(h, None, true);
+        } else if !self.prefs.widget {
+            self.update_icon(false);
+        }
+        self.request_model(h);
+    }
+    unsafe fn privacy(&mut self, h: HWND, private: bool) {
+        if self.prefs.private == private {
+            return;
+        }
+        self.prefs.private = private;
+        if self.job.is_some() {
+            self.privacy_override = Some(private);
+        }
+        if !self.demo {
+            self.model.clear();
+        }
+        if private && (!self.shown || self.mini_open) && self.web.enabled && !self.web.cold() {
+            // Never reuse a hidden compositor frame that still contains names.
+            self.web.dispose(h);
+        }
+        self.request_model(h);
+        self.update_icon(true);
+        if self.job.is_none() && !self.demo && self.prefs.save().is_err() {
+            self.notify_error(h, "隐私设置仅本次生效，未能保存");
+        } else {
+            self.notify(
+                h,
+                if private {
+                    "隐私模式已开启"
+                } else {
+                    "隐私模式已关闭"
+                },
+            );
+        }
+    }
     fn hit(&self, x: i32, y: i32) -> Hit {
+        if self.mini_open {
+            return mini::hit(self, x, y);
+        }
         self.layout()
             .hit(&self.rows, &self.active, self.prefs.private, x, y)
     }
@@ -249,13 +355,30 @@ impl State {
         )
     }
     unsafe fn notify(&mut self, h: HWND, text: &str) {
+        self.notice_error = false;
         self.notice = text.to_string();
+        self.web.sync(h);
         SetTimer(h, 4, 4500, None);
         InvalidateRect(h, null(), 0);
+    }
+    unsafe fn notify_error(&mut self, h: HWND, text: &str) {
+        self.notify(h, text);
+        self.notice_error = true;
     }
     unsafe fn job<F>(&mut self, h: HWND, title: &'static str, task: F)
     where
         F: FnOnce() -> local::Outcome<&'static str> + Send + 'static,
+    {
+        self.start_job(h, title, move || {
+            task().map(|message| Completion {
+                message,
+                verified: None,
+            })
+        })
+    }
+    unsafe fn start_job<F>(&mut self, h: HWND, title: &'static str, task: F)
+    where
+        F: FnOnce() -> local::Outcome<Completion> + Send + 'static,
     {
         if self.job.is_some() {
             self.notify(h, "正在处理，请稍候");
@@ -266,7 +389,9 @@ impl State {
             return;
         }
         self.job = Some(title);
+        self.web.sync(h);
         self.notice.clear();
+        self.notice_error = false;
         InvalidateRect(h, null(), 0);
         let handle = h as usize;
         thread::spawn(move || {
@@ -301,6 +426,8 @@ impl State {
             }
             Hit::Pin => {
                 self.pinned = !self.pinned;
+                self.leave = None;
+                self.adjust_polling(h);
                 self.notify(
                     h,
                     if self.pinned {
@@ -312,11 +439,13 @@ impl State {
             }
             Hit::Refresh => {
                 if self.demo {
+                    self.checked = data::now();
                     self.notify(h, "演示数据已刷新")
                 } else if self.busy {
                     self.notify(h, "正在刷新，请稍候")
                 } else {
                     self.notice.clear();
+                    self.notice_error = false;
                     self.refresh(h)
                 }
             }
@@ -350,18 +479,39 @@ impl State {
                 PostMessageW(h, EDIT, i, 0);
             }
             Hit::Switch(i) => {
+                if self.job.is_some()
+                    || self.login_complete
+                    || !webbridge::can_switch(&self.rows[i], &self.active)
+                {
+                    return;
+                }
+                if self.events.offline {
+                    self.notify_error(h, "网络离线，请先点刷新重试");
+                    return;
+                }
                 let expected = self.active.clone();
                 let target = self.rows[i].4.clone();
                 let slot = self.rows[i].6;
+                // Don't start two queries against the same profile or let an
+                // older worker overwrite the response used for validation.
+                if self.monitor.pending(&target) {
+                    self.notify(h, "目标账号正在刷新，请稍后切换");
+                    return;
+                }
                 if self.demo {
                     self.active = target;
+                    self.down = Hit::None;
+                    self.hovered = Hit::None;
                     self.update_icon(false);
                     self.notify(h, "演示模式 · 已模拟切换");
                     return;
                 }
-                self.job(h, "正在验证并切换…", move || {
-                    local::switch(slot, &expected, &target)?;
-                    Ok("已切换 · 现有会话可能需重开")
+                self.start_job(h, "正在验证并切换…", move || {
+                    let verified = local::switch(slot, &expected, &target)?;
+                    Ok(Completion {
+                        message: "已切换 · 现有会话可能需重开",
+                        verified: Some(verified),
+                    })
                 })
             }
             _ => {}
@@ -377,10 +527,46 @@ impl State {
         }
         self.schedule(h, None, false);
     }
+    unsafe fn adjust_polling(&mut self, h: HWND) {
+        self.listen_outside(h, self.click_panel());
+        SetTimer(
+            h,
+            2,
+            if self.web.hold() || self.pinned || self.click_panel() {
+                5000
+            } else {
+                100
+            },
+            None,
+        );
+    }
     unsafe fn place(&mut self, h: HWND) {
-        if !self.shown {
+        KillTimer(h, HOVER_TIMER);
+        // A refresh while settings are open must not replace them with a panel.
+        if self.prefs.mini && !self.web.settings() {
+            let opening = !self.mini_open;
+            self.mini_open = true;
+            self.shown = true;
+            if opening {
+                self.leave = None;
+                self.mini_page = 0;
+                self.adjust_polling(h);
+            }
+            mini::show(h, self);
+            return;
+        }
+        if self.mini_open {
+            self.hide_mini(h);
+        }
+        if !self.shown && !self.web.enabled {
             self.scan();
+            self.shown = true;
+            self.request_model(h);
             self.update_icon(false);
+        }
+        if self.web.enabled {
+            webwindow::Browser::show_panel(self, h);
+            return;
         }
         let m = MonitorFromPoint(self.anchor, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = zeroed();
@@ -417,15 +603,32 @@ impl State {
         );
         self.shown = true;
         self.leave = None;
-        SetTimer(h, 2, 100, None);
+        self.adjust_polling(h);
         SetTimer(h, 3, 30000, None);
         InvalidateRect(h, null(), 0);
     }
+    unsafe fn hide_mini(&mut self, h: HWND) {
+        self.mini_open = false;
+        self.mini_page = 0;
+        self.hovered = Hit::None;
+        self.down = Hit::None;
+        self.shown = false;
+        KillTimer(h, 3);
+        ShowWindow(h, SW_HIDE);
+        SetTimer(h, 8, 8000, None);
+    }
     unsafe fn close(&mut self, h: HWND) {
+        self.listen_outside(h, false);
+        self.cancel_hover(h);
         self.hovered = Hit::None;
         self.down = Hit::None;
         self.widget.focus = None;
         self.shown = false;
+        if self.mini_open {
+            self.hide_mini(h);
+        } else {
+            self.web.hide(h);
+        }
         self.pinned = false;
         KillTimer(h, 2);
         KillTimer(h, 3);
@@ -433,11 +636,39 @@ impl State {
         SetTimer(h, 8, 8000, None);
     }
     unsafe fn menu(&mut self, h: HWND) {
+        if self.modal || self.events.sleeping() || self.web.modal {
+            return;
+        }
+        self.cancel_hover(h);
+        if self.shown && !self.web.hold() {
+            self.close(h);
+        }
+        if traymenu::open(h, self) {
+            return;
+        }
+        // Preserve the standard, accessible system menu for high contrast,
+        // screen readers, and systems where the custom window cannot open.
         let m = CreatePopupMenu();
         let add = |id, t: &str| {
             AppendMenuW(m, MF_STRING, id, wide(t).as_ptr());
         };
         add(1, "立即刷新");
+        add(
+            35,
+            if self.prefs.click_only {
+                "改为悬停显示"
+            } else {
+                "改为点击显示"
+            },
+        );
+        add(
+            36,
+            if self.prefs.mini {
+                "使用完整面板"
+            } else {
+                "使用 Mini 面板"
+            },
+        );
         add(34, "任务栏小组件…");
         add(
             32,
@@ -453,10 +684,14 @@ impl State {
         add(31, "添加账号…");
         add(201, "重新检测本机登录");
         add(7, "导入或更新 auth.json…");
-        if data::root().join("original.dpapi").exists() {
+        if !self.demo && data::root().join("original.dpapi").exists() {
             add(8, "恢复切号前的原始登录");
         }
-        for n in 1..=data::ag_count(&data::read(data::config())) {
+        for n in 1..=if self.demo {
+            0
+        } else {
+            data::ag_count(&data::read(data::config()))
+        } {
             add(100 + n, &format!("登录 Antigravity {n:02}"))
         }
         add(5, "Windows 凭据管理器");
@@ -489,7 +724,10 @@ impl State {
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(4, "退出 QuotaLeaf");
         let mut pt = zeroed();
-        GetCursorPos(&mut pt);
+        if GetCursorPos(&mut pt) == 0 {
+            DestroyMenu(m);
+            return;
+        }
         SetForegroundWindow(h);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
         DestroyMenu(m);
@@ -497,25 +735,28 @@ impl State {
         self.command(h, id)
     }
     unsafe fn command(&mut self, h: HWND, id: i32) {
+        if id == 37 {
+            PostMessageW(h, OPEN_MENU, 1, 0);
+            return;
+        }
+        if matches!(id, 35 | 36) {
+            let (key, value) = if id == 35 {
+                ("clickOnly", !self.prefs.click_only)
+            } else {
+                ("mini", !self.prefs.mini)
+            };
+            let command = serde_json::json!({"cmd":"pref","key":key,"value":value});
+            match webbridge::command(h, self, &command) {
+                Ok(_) if !self.web.settings() => self.close(h),
+                Ok(_) => self.web.sync(h),
+                Err(message) => self.notify_error(h, &message),
+            }
+            return;
+        }
         if id == 32 {
-            if self.modal || self.job.is_some() {
-                return;
+            if !self.modal {
+                self.privacy(h, !self.prefs.private);
             }
-            self.prefs.private = !self.prefs.private;
-            if !self.demo && self.prefs.save().is_err() {
-                self.prefs.private = !self.prefs.private;
-                self.notify(h, "设置保存失败");
-                return;
-            }
-            self.update_icon(true);
-            self.notify(
-                h,
-                if self.prefs.private {
-                    "隐私模式已开启"
-                } else {
-                    "隐私模式已关闭"
-                },
-            );
             return;
         }
         if id == 34 {
@@ -650,39 +891,73 @@ impl State {
         }
     }
     unsafe fn dispatch(&mut self, h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
+        if self.event(h, msg, w, l) {
+            return Some(0);
+        }
         match msg {
+            WM_INPUT => {
+                self.outside_input(h, l);
+                return None;
+            }
+            MODEL_READY => {
+                self.reading_model = false;
+                let ready = MODEL.lock().unwrap().take();
+                if let Some((account, value)) = ready {
+                    if account != self.active {
+                        self.request_model(h);
+                    } else if !self.prefs.private && value != self.model {
+                        self.model = value;
+                        self.web.sync(h);
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+            }
             WM_TIMER if w == 8 => {
                 KillTimer(h, 8);
-                if !self.shown && !self.modal && (!self.prefs.widget || self.prefs.private) {
+                if !self.popup.visible()
+                    && (!self.shown || (self.web.enabled && !self.mini_open))
+                    && !self.modal
+                    && (!self.prefs.widget || self.prefs.private)
+                {
                     render::release();
                 }
             }
             WM_TIMER if w == 7 => self.sync_widget(false),
-            WM_TIMER if w == 5 => {
-                if !self.demo {
-                    let next = local::active();
-                    if next != self.active {
-                        self.active = next;
-                        if self.shown && self.prefs.focus_layout {
-                            self.place(h)
-                        }
-                        InvalidateRect(h, null(), 0);
-                    } else if self.prefs.widget {
-                        return Some(0);
+            avoid::READY => {
+                self.widget.bounds.result();
+                self.sync_widget(false);
+            }
+            WM_TIMER if w == avoid::RECHECK => {
+                KillTimer(h, w);
+                self.widget.bounds.invalidate();
+                self.sync_widget(false);
+            }
+            m if self.widget.bounds.shell != 0 && m == self.widget.bounds.shell => {
+                match w as u32 & 0x7fff {
+                    HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED => {
+                        SetTimer(h, avoid::RECHECK, 650, None);
                     }
-                    self.update_icon(false);
+                    HSHELL_WINDOWACTIVATED => self.sync_widget(false),
+                    _ => {}
                 }
             }
             WM_TIMER if w == 4 => {
                 self.notice.clear();
+                self.notice_error = false;
+                self.popup.repaint();
+                self.web.sync(h);
                 KillTimer(h, 4);
                 InvalidateRect(h, null(), 0);
             }
             WM_TIMER if w == 2 && self.modal => {}
+            WM_TIMER if w == HOVER_TIMER => self.hover_tick(h),
             WM_MOUSEMOVE => {
                 let hit = self.point(l);
                 if hit != self.hovered {
                     self.hovered = hit;
+                    if self.mini_open {
+                        mini::arm_clock(h, self)
+                    }
                     InvalidateRect(h, null(), 0);
                 }
                 let mut track = TRACKMOUSEEVENT {
@@ -698,14 +973,30 @@ impl State {
             }
             0x02a3 => {
                 self.hovered = Hit::None;
+                if self.mini_open {
+                    mini::arm_clock(h, self)
+                }
                 InvalidateRect(h, null(), 0);
             }
             WM_SETCURSOR if self.hovered != Hit::None => {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 return Some(1);
             }
+            // The native panel doubles as the hidden tray message window.
+            // Ignore late pointer events once dismissed or replaced by WebView2.
+            WM_LBUTTONDOWN | WM_LBUTTONUP if !self.shown || IsWindowVisible(h) == 0 => {
+                if self.down != Hit::None {
+                    self.down = Hit::None;
+                    ReleaseCapture();
+                }
+            }
             WM_LBUTTONDOWN => {
-                self.down = self.point(l);
+                let target = self.point(l);
+                self.down = if self.mini_open {
+                    mini::press(target, self.hovered)
+                } else {
+                    target
+                };
                 if self.down != Hit::None {
                     SetCapture(h);
                     InvalidateRect(h, null(), 0);
@@ -721,28 +1012,34 @@ impl State {
                 InvalidateRect(h, null(), 0);
             }
 
-            WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_THEMECHANGED => {
+            WM_TIMECHANGE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_THEMECHANGED => {
+                self.widget.bounds.invalidate();
+                if msg == WM_TIMECHANGE {
+                    self.arm_schedule(h);
+                    self.arm_updates(h);
+                }
+                if self.mini_open {
+                    mini::show(h, self);
+                }
                 self.sync_widget(true);
+                self.web.sync(h);
                 InvalidateRect(h, null(), 0);
             }
             TRAY if w == 1 && !self.modal => match l as u32 {
-                WM_MOUSEMOVE if !self.shown => {
-                    let mut id: NOTIFYICONIDENTIFIER = zeroed();
-                    id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
-                    id.hWnd = h;
-                    id.uID = 1;
-                    let mut rect = zeroed();
-                    GetCursorPos(&mut self.anchor);
-                    let hit = Shell_NotifyIconGetRect(&id, &mut rect);
-                    if self.demo || hit == 1 || (hit == 0 && PtInRect(&rect, self.anchor) != 0) {
-                        self.place(h)
-                    }
+                WM_MOUSEMOVE if !self.popup.visible() => self.tray_hover(h),
+                WM_LBUTTONUP if self.web.hold() => {
+                    SetForegroundWindow(self.web.owner(h));
                 }
                 WM_LBUTTONUP => {
-                    if self.pinned {
+                    traymenu::close(self);
+                    if self.pinned || self.click_panel() {
                         self.close(h)
                     } else {
-                        self.pinned = true;
+                        self.cancel_hover(h);
+                        self.widget.focus = None;
+                        self.pinned = !self.prefs.click_only;
+                        self.leave = None;
+                        self.adjust_polling(h);
                         GetCursorPos(&mut self.anchor);
                         self.place(h);
                     }
@@ -750,43 +1047,18 @@ impl State {
                 WM_RBUTTONUP => self.menu(h),
                 _ => {}
             },
-            WM_TIMER if w == 1 => {
-                let now = data::now();
-                if self.job.is_none()
-                    && (now - self.monitor.scan >= self.prefs.interval as i64 * 60
-                        || self
-                            .monitor
-                            .health
-                            .iter()
-                            .any(|(k, v)| v.next <= now && !self.monitor.pending(k)))
-                {
-                    self.schedule(h, None, true)
-                }
-                if self.prefs.updates && !self.modal {
-                    update::check(false, true);
-                }
-            }
             WM_TIMER if w == 2 => {
-                if self.last_scan.elapsed().as_secs() >= 5 && !self.demo {
-                    let prev = (self.active.clone(), self.model.clone());
-                    self.scan();
-                    if prev.0 != self.active || !self.prefs.widget {
-                        self.update_icon(false);
-                    }
-                    if prev.0 != self.active && self.prefs.focus_layout {
-                        self.place(h)
-                    }
-                    if prev.0 != self.active || prev.1 != self.model {
-                        InvalidateRect(h, null(), 0);
-                    }
+                if !self.demo && !self.events.paused() && self.last_scan.elapsed().as_secs() >= 5 {
+                    self.last_scan = Instant::now();
+                    self.request_model(h);
                 }
-                if self.pinned || self.down != Hit::None {
+                if self.web.hold() || self.pinned || self.down != Hit::None || self.click_panel() {
                     return Some(0);
                 }
                 let mut pt = zeroed();
                 GetCursorPos(&mut pt);
                 let mut r = zeroed();
-                GetWindowRect(h, &mut r);
+                GetWindowRect(self.web.owner(h), &mut r);
                 let near = (pt.x - self.anchor.x).abs() < 18 && (pt.y - self.anchor.y).abs() < 18;
                 if near || self.widget.contains(pt) || PtInRect(&r, pt) != 0 {
                     self.leave = None
@@ -801,7 +1073,11 @@ impl State {
                 }
             }
             WM_TIMER if w == 3 => {
-                InvalidateRect(h, null(), 0);
+                if self.mini_open {
+                    mini::tick(h, self);
+                } else {
+                    InvalidateRect(h, null(), 0);
+                }
             }
             WM_LBUTTONUP => {
                 let pressed = std::mem::take(&mut self.down);
@@ -815,14 +1091,16 @@ impl State {
             WM_CONTEXTMENU => self.menu(h),
             DONE => {
                 self.accept(h);
-                self.alerts();
+                if !self.events.paused() {
+                    self.alerts();
+                }
                 if self.busy {
                     return Some(0);
                 }
-                self.scan();
+                self.rescan(h);
                 if self.monitor.failed_save {
-                    self.notify(h, "仅内存缓存 · 本地保存失败")
-                } else if self.rows.iter().any(|r| r.7 != [0; 2]) {
+                    self.notify_error(h, "仅内存缓存 · 本地保存失败")
+                } else if !self.notice_error && self.rows.iter().any(|r| r.7 != [0; 2]) {
                     self.notify(h, "灰色读数为上次有效值")
                 } else if self.notice == "正在刷新此账号…" {
                     self.notice.clear()
@@ -875,21 +1153,49 @@ impl State {
             }
             LOGGED => {
                 self.job = None;
+                self.arm_schedule(h);
+                let mut privacy_save_failed = false;
                 if !self.demo {
                     self.prefs = prefs::Prefs::load();
+                    if let Some(private) = self.privacy_override.take() {
+                        self.prefs.private = private;
+                        if self.prefs.save().is_err() {
+                            privacy_save_failed = true;
+                        }
+                    }
                 }
                 self.scan();
+                self.model.clear();
+                self.request_model(h);
                 self.update_icon(false);
-                if self.shown && self.prefs.focus_layout {
+                if self.shown && (self.prefs.focus_layout || self.mini_open) {
                     self.place(h);
                 }
-                if let Some(outcome) = JOB.lock().unwrap().take() {
-                    let msg = match outcome {
-                        Ok(m) | Err(m) => m,
+                let result = JOB.lock().unwrap().take();
+                if let Some(outcome) = result {
+                    let ok = outcome.is_ok();
+                    let (msg, verified) = match outcome {
+                        Ok(done) => (done.message, done.verified),
+                        Err(m) => (m, None),
                     };
-                    self.notify(h, msg);
+                    let switched = verified.is_some();
+                    let changed = verified.as_ref().is_some_and(|r| r.4 != self.active);
+                    if let Some(row) = verified {
+                        self.hovered = Hit::None;
+                        self.down = Hit::None;
+                        self.apply_switch(h, row);
+                    }
+                    if changed {
+                        self.notify_error(h, "本机登录已变化，请重新确认");
+                    } else if privacy_save_failed {
+                        self.notify_error(h, &format!("{msg} · 隐私设置仅本次生效"));
+                    } else if !ok {
+                        self.notify_error(h, msg)
+                    } else {
+                        self.notify(h, msg)
+                    }
                     if self.pending_login.is_some() {
-                        if outcome.is_ok() {
+                        if ok {
                             self.login_complete = true;
                         } else {
                             self.pending_login = None;
@@ -898,7 +1204,10 @@ impl State {
                             }
                         }
                     }
-                    if outcome.is_ok() || self.queued {
+                    if switched && !self.queued {
+                        // Discover any newly managed slot, respecting existing deadlines.
+                        self.schedule(h, None, true);
+                    } else if ok || self.queued {
                         self.queued = false;
                         if self.busy {
                             self.queued = true
@@ -922,9 +1231,13 @@ impl State {
                     self.notify(h, "请等待账号操作结束后退出");
                     return Some(0);
                 }
-                if self.busy && !self.demo {
+                if self.busy && !self.demo && self.prefs.cache {
                     self.monitor.save()
                 }
+                traymenu::close(self);
+                self.listen_outside(h, false);
+                self.events.shutdown(h);
+                self.widget.bounds.register(h, false);
                 if !self.widget.h.is_null() {
                     DestroyWindow(self.widget.h);
                 }
@@ -934,6 +1247,7 @@ impl State {
             }
             m if m == self.restart => {
                 Shell_NotifyIconW(NIM_ADD, &self.tray);
+                self.widget.bounds.invalidate();
                 self.sync_widget(true);
             }
             _ => return None,
@@ -941,6 +1255,10 @@ impl State {
         Some(0)
     }
     unsafe fn scroll(&mut self, h: HWND, up: bool) {
+        if self.mini_open {
+            mini::scroll(h, self, up);
+            return;
+        }
         let n = self.rows.len() - self.visible();
         self.offset = if up {
             self.offset.saturating_sub(1)
@@ -953,6 +1271,16 @@ impl State {
     }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    // A system menu runs a nested message loop. DefWindowProc(WM_CLOSE)
+    // would destroy only the tray window and leave the process running.
+    if m == WM_CLOSE && STATE.with(|s| s.try_borrow_mut().is_err()) {
+        EndMenu();
+        SetTimer(h, 16, 200, None);
+        return 0;
+    }
+    if webwindow::route(h, m, w, l) {
+        return 0;
+    }
     if m == OPEN_MENU {
         panels::settings(h, w, l);
         return 0;
@@ -978,15 +1306,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 Default::default()
             };
             state.modal = true;
-            Some(item)
+            Some((item, state.web.owner(h)))
         });
-        if let Some((provider, id, initial)) = entry {
+        if let Some(((provider, id, initial), owner)) = entry {
             let name = if m == EDIT {
                 panels::alias(h, &provider, &initial)
             } else {
                 None
             };
-            let file = if m == PICK { dialog::choose(h) } else { None };
+            let file = if m == PICK {
+                dialog::choose(owner)
+            } else {
+                None
+            };
             STATE.with(|s| {
                 let mut b = s.borrow_mut();
                 let state = b.as_mut().unwrap();
@@ -1015,17 +1347,45 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         }
         return 0;
     }
-    if (m == DONE || m == LOGGED) && STATE.with(|s| s.try_borrow_mut().is_err()) {
-        SetTimer(h, if m == DONE { 11 } else { 12 }, 200, None);
+    if matches!(m, DONE | LOGGED | MODEL_READY) && STATE.with(|s| s.try_borrow_mut().is_err()) {
+        SetTimer(
+            h,
+            match m {
+                DONE => 11,
+                LOGGED => 12,
+                _ => 15,
+            },
+            200,
+            None,
+        );
         return 0;
     }
-    if m == WM_TIMER && (w == 11 || w == 12) {
+    if m == WM_TIMER && matches!(w, 11 | 12 | 15 | 16) {
         KillTimer(h, w);
-        PostMessageW(h, if w == 11 { DONE } else { LOGGED }, 0, 0);
+        PostMessageW(
+            h,
+            match w {
+                11 => DONE,
+                12 => LOGGED,
+                16 => WM_CLOSE,
+                _ => MODEL_READY,
+            },
+            0,
+            0,
+        );
         return 0;
     }
     STATE
-        .with(|s| s.try_borrow_mut().ok()?.as_mut()?.dispatch(h, m, w, l))
+        .with(|s| {
+            let mut b = s.try_borrow_mut().ok()?;
+            let st = b.as_mut()?;
+            let result = st.dispatch(h, m, w, l);
+            if matches!(m, DONE | LOGGED) {
+                st.web.sync(h);
+                st.popup.repaint();
+            }
+            result
+        })
         .unwrap_or_else(|| DefWindowProcW(h, m, w, l))
 }
 fn main() {
@@ -1089,9 +1449,32 @@ fn main() {
             return;
         }
         let first_run = !demo && !data::root().join("accounts.json").exists();
+        let prefs = if demo {
+            prefs::Prefs::parse(
+                &serde_json::json!({"layout":"focus","widget":std::env::args().any(|a|a=="--widget"),
+                "mini":std::env::args().any(|a|a=="--mini"),
+                "timeStyle":if std::env::args().any(|a|a=="--countdown"){"countdown"}else{"auto"},
+                "dwell":std::env::args().find_map(|arg|arg.strip_prefix("--dwell-ms=")?.parse::<u32>().ok()).unwrap_or(400),
+                "clickOnly":std::env::args().any(|a|a=="--click-only")}),
+            )
+        } else {
+            prefs::Prefs::load()
+        };
+        let use_web = !std::env::args().any(|s| s == "--native") && webhost::init();
         let mut state = State {
+            popup: Default::default(),
+            events: events::Events::new(h, demo),
+            listening: false,
+            web: webwindow::Browser::new(use_web),
+            hover: None,
+            mini_open: false,
+            mini_page: 0,
+            mini_label_due: None,
+            notice_error: false,
+            privacy_override: None,
+            reading_model: false,
             widget: widget::Bar::new(),
-            monitor: if demo {
+            monitor: if demo || !prefs.cache {
                 Default::default()
             } else {
                 monitor::Monitor::load()
@@ -1129,7 +1512,7 @@ fn main() {
             model: if demo {
                 "最近会话 · GPT-5.4".into()
             } else {
-                local::model()
+                String::new()
             },
             aliases: if demo {
                 serde_json::json!({"demo:Codex:账号 01":"工作","demo:Codex:账号 02":"备用","demo:Antigravity:账号 01 · Gemini":"个人"})
@@ -1145,8 +1528,12 @@ fn main() {
             queued: false,
             pending_login: None,
             login_complete: false,
-            prefs: prefs::Prefs::load(),
-            alerts: prefs::Alerts::load(),
+            prefs,
+            alerts: if demo {
+                prefs::Alerts::empty()
+            } else {
+                prefs::Alerts::load()
+            },
             ring_value: None,
         };
         if demo {
@@ -1155,17 +1542,44 @@ fn main() {
                 y: GetSystemMetrics(SM_CYSCREEN) - 5,
             };
             if std::env::args().any(|s| s == "--hover") {
-                state.hovered = Hit::Alias(0);
+                state.hovered = if state.prefs.mini {
+                    Hit::Switch(1)
+                } else {
+                    Hit::Alias(0)
+                };
             }
-            state.place(h);
+            if std::env::args().any(|s| s == "--pools") {
+                let mut other = state.rows[2].clone();
+                other.1 = "账号 01 · Argon".into();
+                other.2[0] = Some(data::Meter(64., data::now() + 5320));
+                state.rows.insert(3, other);
+            }
+            if std::env::args().any(|s| s == "--dwell") {
+                // Exercise the dwell timer without moving the user's cursor.
+                state.pinned = false;
+                if GetCursorPos(&mut state.anchor) != 0 {
+                    let pt = state.anchor;
+                    state.begin_hover(
+                        h,
+                        RECT {
+                            left: pt.x - 8,
+                            top: pt.y - 8,
+                            right: pt.x + 9,
+                            bottom: pt.y + 9,
+                        },
+                        hover::Origin::Tray,
+                    );
+                }
+            } else if !std::env::args().any(|s| s == "--idle") {
+                state.place(h);
+            } else {
+                state.pinned = false;
+            }
             state.update_icon(false);
         } else {
-            state.refresh(h);
-            SetTimer(h, 1, 15000, None);
-            if state.prefs.updates {
-                update::check(false, true);
-            }
-            SetTimer(h, 5, 30000, None);
+            // A cold start should restore cached readings even when offline.
+            state.schedule(h, None, true);
+            state.arm_updates(h);
         }
         STATE.with(|s| *s.borrow_mut() = Some(state));
         if first_run {
@@ -1176,8 +1590,24 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        STATE.with(|state| {
+            if let Some(mut s) = state.borrow_mut().take() {
+                s.web.dispose(h);
+            }
+        });
+        if use_web {
+            webhost::uninit();
+        }
         render::release();
     }
+}
+
+unsafe fn native_update(h: HWND, s: &mut State) {
+    s.offset = s.offset.min(s.rows.len().saturating_sub(s.visible()));
+    s.hovered = Hit::None;
+    s.down = Hit::None;
+    s.update_icon(false);
+    s.web.sync(h);
 }
 
 #[cfg(test)]

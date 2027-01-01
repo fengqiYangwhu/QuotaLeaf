@@ -11,7 +11,7 @@ pub fn selected(rows: &[Row], pref: &Prefs) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, r)| !r.4.is_empty() && r.0 != "QuotaLeaf" && seen.insert(&r.4))
-        .map(|(i, _)| i)
+        .map(|(i, _)| pref.pool_index(rows, i, "widget"))
         .collect();
     if !pref.selection.is_empty() {
         return unique
@@ -106,7 +106,7 @@ unsafe fn covering(screen: RECT, task: HWND) -> bool {
         "Progman" | "WorkerW" | "Shell_TrayWnd"
     )
 }
-unsafe fn position(p: &Prefs, n: usize) -> Option<Layout> {
+unsafe fn position(h: HWND, p: &Prefs, n: usize, bounds: &mut avoid::Bounds) -> Option<Layout> {
     let task = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
     let mut rect = zeroed();
     if task.is_null() || IsWindowVisible(task) == 0 || GetWindowRect(task, &mut rect) == 0 {
@@ -126,7 +126,7 @@ unsafe fn position(p: &Prefs, n: usize) -> Option<Layout> {
         && GetWindowRect(notify, &mut r) != 0
         && r.right > r.left)
         .then_some(r.left);
-    layout(
+    let mut next = layout(
         rect,
         info.rcMonitor,
         edge,
@@ -134,9 +134,27 @@ unsafe fn position(p: &Prefs, n: usize) -> Option<Layout> {
         p.style,
         p.shift,
         n,
-    )
+    )?;
+    if p.avoid_icons {
+        let gap = (5 * next.dpi + 48) / 96;
+        let right = edge.unwrap_or(rect.right - (300 * next.dpi + 48) / 96) - gap;
+        let areas = bounds.areas(h, task);
+        if !areas.is_empty() {
+            (next.x, next.count) = avoid::fit(
+                rect.left.max(info.rcMonitor.left),
+                right.min(info.rcMonitor.right),
+                next.x,
+                next.cell,
+                next.count,
+                gap,
+                areas,
+            )?;
+        }
+    }
+    Some(next)
 }
 pub struct Bar {
+    pub bounds: avoid::Bounds,
     pub h: HWND,
     pub focus: Option<String>,
     running: bool,
@@ -172,6 +190,7 @@ impl Bar {
             null(),
         );
         Self {
+            bounds: Default::default(),
             h,
             focus: None,
             running: false,
@@ -197,11 +216,18 @@ impl State {
         if b.h.is_null() {
             return;
         }
-        let on = self.prefs.widget && !self.prefs.private;
+        let on = self.prefs.widget && !self.prefs.private && !self.events.sleeping();
         if on != b.running {
             b.running = on;
+            b.bounds.register(self.tray.hWnd, on);
             if on {
-                SetTimer(self.tray.hWnd, 7, 1500, None);
+                // Explorer can auto-hide or move without a shell event.
+                SetTimer(
+                    self.tray.hWnd,
+                    7,
+                    if b.bounds.shell == 0 { 1500 } else { 3000 },
+                    None,
+                );
             } else {
                 KillTimer(self.tray.hWnd, 7);
                 b.focus = None;
@@ -214,7 +240,7 @@ impl State {
         if dirty {
             b.items = selected(&self.rows, &self.prefs);
         }
-        let Some(next) = position(&self.prefs, b.items.len()) else {
+        let Some(next) = position(self.tray.hWnd, &self.prefs, b.items.len(), &mut b.bounds) else {
             b.hide();
             return;
         };
@@ -265,15 +291,22 @@ impl State {
         }
     }
     unsafe fn widget_event(&mut self, msg: u32, w: usize, l: isize) {
-        if self.modal || self.prefs.private || !self.prefs.widget {
+        if self.modal
+            || self.web.hold()
+            || self.prefs.private
+            || !self.prefs.widget
+            || (msg == WM_MOUSEMOVE && (self.prefs.click_only || self.popup.visible()))
+        {
             return;
         }
         let h = self.tray.hWnd;
         let Some(g) = self.widget.layout else { return };
         if msg == WM_RBUTTONUP {
-            self.close(h);
-            PostMessageW(h, OPEN_MENU, 4, 0);
+            self.menu(h);
             return;
+        }
+        if msg == WM_LBUTTONUP {
+            traymenu::close(self);
         }
         if msg == WM_MOUSEWHEEL {
             let b = &mut self.widget;
@@ -298,15 +331,23 @@ impl State {
             return;
         };
         let same = self.widget.focus.as_ref() == Some(&row.4);
-        if msg == WM_LBUTTONUP && self.pinned && same {
+        if msg == WM_LBUTTONUP && (self.pinned || self.click_panel()) && same {
             self.close(h);
             return;
         }
         if msg == WM_MOUSEMOVE && (self.pinned || (same && self.shown)) {
             return;
         }
-        self.pinned = msg == WM_LBUTTONUP;
-        self.widget.focus = Some(row.4.clone());
+        let target = row.4.clone();
+        if msg == WM_LBUTTONUP {
+            self.cancel_hover(h);
+            self.leave = None;
+        }
+        self.pinned = msg == WM_LBUTTONUP && !self.prefs.click_only;
+        if !same {
+            self.mini_page = 0;
+        }
+        self.widget.focus = Some(target);
         self.offset = self
             .layout()
             .offset_for(idx)
@@ -315,7 +356,22 @@ impl State {
             x: g.x + col as i32 * g.cell + g.cell / 2,
             y: g.y + g.height / 2,
         };
-        self.place(h);
+        if msg == WM_LBUTTONUP {
+            self.adjust_polling(h);
+            self.place(h);
+        } else {
+            let left = g.x + col as i32 * g.cell;
+            self.begin_hover(
+                h,
+                RECT {
+                    left,
+                    top: g.y,
+                    right: left + g.cell,
+                    bottom: g.y + g.height,
+                },
+                hover::Origin::Widget,
+            );
+        }
     }
 }
 unsafe extern "system" fn window(h: HWND, m: u32, w: usize, l: isize) -> isize {
@@ -394,7 +450,7 @@ unsafe fn draw(target: HDC, s: &State) {
     let dc = CreateCompatibleDC(target);
     let bitmap = CreateCompatibleBitmap(target, g.width(), g.height);
     let previous = SelectObject(dc, bitmap);
-    let (bg, fg, track, green, blue, red) = if paint::dark() {
+    let (bg, fg, track, green, blue, red) = if s.dark() {
         (0x22252b, 0xf8f9fb, 0x50565e, 0x3cdab1, 0x81baff, 0xff8077)
     } else {
         (0xf6f8fb, 0x1b2433, 0xd6dfe8, 0x006950, 0x165dbe, 0xb32923)

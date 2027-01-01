@@ -90,6 +90,13 @@ fn codex(v: &V, label: &str) -> Row {
     }
     r
 }
+pub fn codex_profile(limits: &V, id: &str, slot: usize, renewable: bool) -> Row {
+    let mut r = codex(limits, &format!("账号 {slot:02}"));
+    r.4 = id.into();
+    r.5 = renewable;
+    r.6 = slot;
+    r
+}
 fn parse_ag(v: &V, label: &str, rows: &mut Vec<Row>) {
     let groups = &v["command"]["data"]["groups"];
     let start = rows.len();
@@ -245,7 +252,11 @@ pub fn query(i: usize) -> Option<V> {
         for (id, msg) in [
             (
                 1,
-                r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":"0.10.0"}}}"#,
+                concat!(
+                    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"quotaleaf","version":""#,
+                    env!("CARGO_PKG_VERSION"),
+                    r#""}}}"#
+                ),
             ),
             (
                 2,
@@ -370,6 +381,7 @@ pub fn empty_row() -> Row {
 pub struct Source {
     pub id: String,
     pub uid: String,
+    pub snapshot: bool,
     pub run: Box<dyn FnOnce() -> Vec<Row> + Send>,
 }
 fn should_link(
@@ -397,23 +409,20 @@ pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<So
         jobs.push(Source {
             id: id.clone(),
             uid,
+            snapshot: false,
             run: Box::new(move || {
-                let label = format!("账号 {i:02}");
-                let mut r = codex(&query(i).unwrap_or_default(), &label);
+                let mut r = codex_profile(&query(i).unwrap_or_default(), &id, i, renewable);
                 let mut fallback = false;
                 if r.2.iter().all(Option::is_none) && active && !renewable && local::active() == id
                 {
                     if let Some(limits) = query(0).filter(|_| local::active() == id) {
-                        r = codex(&limits, &label);
+                        r = codex_profile(&limits, &id, i, renewable);
                         fallback = true;
                     }
                 }
                 if local::info(i).0 != id {
                     return vec![];
                 }
-                r.4 = id;
-                r.5 = renewable;
-                r.6 = i;
                 if allow_mirror && !fallback && r.2.iter().any(Option::is_some) {
                     local::mirror(i)
                 }
@@ -427,6 +436,7 @@ pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<So
             Source {
                 id: current.clone(),
                 uid: current.clone(),
+                snapshot: false,
                 run: Box::new(move || {
                     let limits = query(0);
                     if local::active() != current {
@@ -447,6 +457,7 @@ pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<So
         jobs.push(Source {
             id: id.clone(),
             uid: id,
+            snapshot: false,
             run: Box::new(move || {
                 if !connect::signed_ag(i) {
                     return vec![];
@@ -469,6 +480,7 @@ pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<So
         jobs.push(Source {
             id: id.clone(),
             uid: id,
+            snapshot: false,
             run: Box::new(move || connect::read_link(p, i).into_iter().collect()),
         })
     }
@@ -501,6 +513,7 @@ pub fn sources(prefs: &crate::prefs::Prefs, allow_mirror: bool) -> Option<Vec<So
         jobs.push(Source {
             id: id.clone(),
             uid: id,
+            snapshot: a["snapshot"].is_string(),
             run: Box::new(move || {
                 let v = if let Some(file) = a["snapshot"].as_str() {
                     read(root().join(file))

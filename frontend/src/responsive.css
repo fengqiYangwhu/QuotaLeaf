@@ -1,0 +1,96 @@
+.panel.docked{place-self:end;margin-right:12px;transform-origin:bottom right}
+@media(max-width:760px){
+  .settings{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
+  aside{flex-direction:row-reverse;align-items:center;padding:10px}
+  .brand{display:none}
+  aside nav{display:flex;flex:1;gap:2px}
+  aside button{font-size:13px;gap:5px;padding:8px;justify-content:center;width:auto}
+  .back{margin:0 auto 0 0}
+  .content{border:0;padding:19px}
+  .dock{padding:0 12px 12px}
+  .demo span{display:none}
+  .panel.docked{margin:0}
+}
+@media(max-width:550px){
+  .previewBar{margin:12px auto 0;gap:0;padding:4px;max-width:100%}
+  .previewBar nav button{padding:0 7px;font-size:12px}
+  .previewBar nav svg,aside svg,.system,.demo{display:none}
+  .tools{padding:0 0 0 3px}
+  .tools .icon{width:29px}
+  .stage{padding:12px 8px}
+  .dock{justify-content:flex-end}
+  .content{padding:16px 13px}
+  .field{padding:10px 12px;gap:6px;font-size:13px}
+  .manage{flex-wrap:wrap;justify-content:space-between}
+  .manage .who{max-width:72%}
+  .manage .actions{flex-basis:100%;justify-content:space-between}
+  .manage .icon{width:36px}
+  .layouts,.styles{gap:7px}
+  .styles button{font-size:12px}
+  .styles button small{font-size:11px}
+  .styles .lucide-check{display:none}
+  .styles .token b{max-width:44px}
+  .segment button{padding:5px 9px}
+  aside button{padding:7px 6px;font-size:12px}
+  .panel{--gap:14px}
+  .panelHead{padding:14px;gap:5px}
+  .panelHead small{font-size:11px}
+  .privacy{padding-inline:5px}
+  .panelHead .actions{gap:0}
+  .account{grid-template-columns:48px minmax(0,1fr) var(--measure) var(--measure)}
+  .account.hero{padding:12px 8px 16px;margin-inline:8px}
+  .hero .ringButton .rings{width:min(25vw,100px);height:auto}
+  .hero .digit{font-size:29px}
+  .hero .line{gap:6px}
+  .alias{font-size:15px}
+  .list .rings{width:39px}
+  .list .account+.account:before{left:60px}
+  .line{gap:5px}
+  .badge,.swap{font-size:11px;padding:0 5px}
+  .amount small{font-size:11px}
+  footer{padding:8px;gap:1px}
+  footer button{padding:7px 5px}
+  .list .digit{font-size:20px}
+  .tray{padding-right:8px}
+}
+@media(max-width:370px){
+  .previewBar nav button{padding:0 5px}
+  .tools .icon{width:26px}
+  .panelHead small,footer span svg,.clock{display:none}
+  .panel{--gap:11px}
+  .list .line{align-items:start;flex-direction:column;gap:2px}
+  .list .alias{max-width:100%}
+  .list .service{margin-top:1px}
+  .list .account{padding-inline:10px}
+  .accountToolbar{gap:5px}
+  .accountToolbar button{padding-inline:8px}
+  .styles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  aside button{padding:6px 4px}
+}
+@media(max-height:700px){
+  .previewBar{margin-top:8px}
+  .stage{padding-block:9px}
+  .dock{padding-bottom:8px}
+  .account{min-height:69px}
+  .account.hero{row-gap:4px;padding-block:9px}
+  .hero .ringButton .rings{width:78px;height:auto}
+  .hero .digit{font-size:26px}
+  .hero .amount{gap:3px}
+  .panelHead{padding-block:9px}
+  .columns{padding-top:5px}
+  footer{padding-block:5px}
+}
+@media(max-height:565px){
+  .panel{display:block;overflow-y:auto}
+  .list{overflow-y:visible}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*:before,*:after{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+}
+@media(prefers-reduced-transparency:reduce){
+  main :is(.window,.tray,.previewBar,.demo,.restore,.account.hero,.group){background:var(--bg);backdrop-filter:none}
+}
+@media(forced-colors:active){
+  button[aria-pressed=true],button[aria-current],.toggle{border:2px solid Highlight}
+  .toggle span{background:ButtonText}
+}

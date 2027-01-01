@@ -32,6 +32,8 @@ enum Action {
     Ring(usize),
     Mode(bool),
     Layout(bool),
+    Mini(bool),
+    ClickOnly(bool),
     Style(usize),
     Select(usize),
     DefaultAccounts,
@@ -244,6 +246,8 @@ impl Panel {
             Action::Interval(v) => self.prefs.interval = v,
             Action::Ring(v) => self.prefs.ring = v,
             Action::Layout(v) => self.prefs.focus_layout = v,
+            Action::Mini(v) => self.prefs.mini = v,
+            Action::ClickOnly(v) => self.prefs.click_only = v,
             Action::Mode(v) => {
                 self.prefs.widget = v;
                 self.msg = if self.prefs.private {
@@ -421,10 +425,11 @@ impl Panel {
                             }
                         }
                     }
+                    st.arm_schedule(st.tray.hWnd);
+                    st.arm_updates(st.tray.hWnd);
                 }
             });
             if !self.demo && !old.updates && self.prefs.updates {
-                update::check(false, true);
                 SetTimer(h, 21, 350, None);
             }
             if self.msg.is_empty() {
@@ -975,8 +980,18 @@ impl Canvas<'_> {
         }
     }
     unsafe fn general(&mut self, p: &Panel) {
-        self.rect(Area(24, 72, 460, 215), 15, self.box_bg);
-        self.title(43, 100, 120, "自动刷新");
+        self.rect(Area(24, 69, 460, 224), 15, self.box_bg);
+        self.title(43, 91, 137, "显示方式");
+        self.segment(209,74,256,&[
+            ("悬停显示",Action::ClickOnly(false),!p.prefs.click_only),
+            ("点击显示",Action::ClickOnly(true),p.prefs.click_only),
+        ]);
+        self.title(43, 127, 137, "面板样式");
+        self.segment(209,110,256,&[
+            ("Mini",Action::Mini(true),p.prefs.mini),
+            ("完整面板",Action::Mini(false),!p.prefs.mini),
+        ]);
+        self.title(43, 163, 120, "自动刷新");
         let items = [1, 5, 15, 30, 60].map(|n| {
             (
                 match n {
@@ -990,23 +1005,21 @@ impl Canvas<'_> {
                 p.prefs.interval == n,
             )
         });
-        self.segment(175, 83, 290, &items);
-        self.rect(Area(43, 126, 420, 1), 0, self.line);
-        self.title(43, 154, 137, "任务栏显示");
+        self.segment(175, 146, 290, &items);
+        self.title(43, 199, 137, "任务栏显示");
         self.segment(
             209,
-            137,
+            182,
             256,
             &[
                 ("应用图标", Action::Mode(false), !p.prefs.widget),
                 ("小组件", Action::Mode(true), p.prefs.widget),
             ],
         );
-        self.rect(Area(43, 181, 420, 1), 0, self.line);
         if p.prefs.widget {
-            self.title(43, 209, 124, "任务栏小组件");
+            self.title(43, 235, 124, "任务栏小组件");
             self.button(
-                Area(209, 192, 256, 34),
+                Area(209, 218, 256, 34),
                 Action::Page(Page::Widget),
                 "样式与账号  ›",
                 self.blue,
@@ -1014,11 +1027,11 @@ impl Canvas<'_> {
                 13,
             );
         } else {
-            self.title(43, 209, 124, "托盘圆环");
+            self.title(43, 235, 124, "托盘圆环");
             let ring = p.prefs.ring;
             self.segment(
                 209,
-                192,
+                218,
                 256,
                 &[
                     ("5 小时", Action::Ring(0), ring == 0),
@@ -1027,11 +1040,10 @@ impl Canvas<'_> {
                 ],
             );
         }
-        self.rect(Area(43, 234, 420, 1), 0, self.line);
-        self.title(43, 260, 145, "悬停面板布局");
+        self.title(43, 271, 145, "完整面板布局");
         self.segment(
             209,
-            243,
+            254,
             256,
             &[
                 ("轻盈列表", Action::Layout(false), !p.prefs.focus_layout),
